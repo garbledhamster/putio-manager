@@ -422,6 +422,13 @@ export class DownloadQueue {
         const record = this.recovery[job.id];
         if (record) { record.intent = "canceled"; await this.changed(); await this.flush(); }
         if (this.uncertainCloses.has(job.id) || record?.closeUncertainProcess !== undefined) throw new Error("Canceled partial could not be safely removed.");
+        // The active publication guard can finish cancellation while cancelJobs waits for it.
+        // Only durable release tombstones authorize skipping a second artifact removal.
+        const stage = record?.delivery;
+        const alreadyReleased = activeJobs.includes(job) && job.status === "canceled" && record?.intent === "canceled" &&
+          !!stage && stage.stageAnchorRelease === "released" && stage.destinationAnchorRelease === "released" &&
+          !(stage.retiredDestinations ?? []).some(item => item.release !== "released");
+        if (alreadyReleased) { job.bytesReceived = 0; job.speed = 0; job.error = undefined; changed = true; continue; }
         const root = this.roots.get(job.id);
         try {
           if (record?.delivery && !root) throw new Error("Destination root is unavailable.");

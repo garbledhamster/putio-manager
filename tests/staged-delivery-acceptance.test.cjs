@@ -153,3 +153,74 @@ for(const mode of ['local','remote']) test(`${mode}: unowned planned destination
 for(const mode of ['local','remote']) test(`${mode}: copy failure does not report destination verification`,async t=>{
  let target,fail=true;const open=fs.open;fs.open=async(...args)=>{const h=await open(...args);if(fail&&target&&String(args[0]).toLowerCase().startsWith(target.toLowerCase())&&args[1]==='wx'){fail=false;h.write=async()=>{throw Object.assign(Error('synthetic copy failure'),{code:'EIO'})}}return h};t.after(()=>{fs.open=open});const f=await withEngine(t,mode,{staging:true,file:{size:7},bytes:'payload'});target=f.root;const {jobId}=await f.client.execute('downloadFile',['1',{deleteAfterDownload:true}]);const failed=await terminal(f.client);assert.equal(failed.id,jobId);assert.equal(failed.status,'needs-attention');assert.equal(failed.verification,undefined);const saved=JSON.parse(await fs.readFile(path.join(f.dir,'state','engine.json'),'utf8'));assert.equal(saved.recovery[jobId].delivery.verification,'verified');await assert.rejects(fs.lstat(path.join(f.root,'file.bin')),{code:'ENOENT'});assert.deepEqual(f.deleted,[]);
 });
+
+test('local: cancel recognizes anchors already released by the active publication guard', async t => {
+  let copyBlocked = false;
+  let releaseCopy;
+  let destination;
+  const copyGate = new Promise(resolve => { releaseCopy = resolve; });
+  const open = fs.open;
+  fs.open = async (...args) => {
+    const handle = await open(...args);
+    if (!copyBlocked && destination && args[1] === 'wx' &&
+        path.dirname(String(args[0])).toLowerCase() === destination.toLowerCase()) {
+      const write = handle.write.bind(handle);
+      handle.write = async (...values) => {
+        copyBlocked = true;
+        await copyGate;
+        return write(...values);
+      };
+    }
+    return handle;
+  };
+  t.after(() => { fs.open = open; releaseCopy(); });
+
+  const fixture = await withEngine(t, 'local', { staging: true, file: { size: 7 }, bytes: 'payload' });
+  destination = fixture.root;
+  const sentinel = path.join(fixture.stage, 'sentinel');
+  await fs.writeFile(sentinel, 'safe');
+  const { jobId } = await fixture.client.execute('downloadFile', ['1', { deleteAfterDownload: true }]);
+  const copyDeadline = Date.now() + 5000;
+  while (!copyBlocked && Date.now() < copyDeadline) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(copyBlocked, true);
+
+  const controller = fixture.client.queue.active.get(jobId);
+  assert.ok(controller);
+  const abort = controller.abort;
+  let deferredAbort;
+  let cancelTimeout;
+  // Let the active publication guard finish cancellation before it receives the abort.
+  controller.abort = (...args) => { deferredAbort = args; };
+  try {
+    const cancel = fixture.client.execute('cancelDownloads', [[jobId]]).then(
+      () => ({ ok: true }),
+      error => ({ ok: false, error }),
+    );
+    const intentDeadline = Date.now() + 5000;
+    while (fixture.recoveryIntent(jobId) !== 'canceled' && Date.now() < intentDeadline) {
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    assert.equal(fixture.recoveryIntent(jobId), 'canceled');
+    releaseCopy();
+    const result = await Promise.race([cancel, new Promise((_, reject) => {
+      cancelTimeout = setTimeout(() => reject(Error('cancel did not settle')), 5000);
+    })]);
+    if (!result.ok) throw result.error;
+
+    const job = (await fixture.client.getSnapshot()).jobs.find(item => item.id === jobId);
+    assert.equal(job?.status, 'canceled');
+    assert.deepEqual(fixture.deleted, []);
+    assert.equal(await fs.readFile(sentinel, 'utf8'), 'safe');
+    assert.deepEqual(fixture.anchorReleaseState(jobId), { stage: 'released', destination: 'released' });
+    const namespace = (await fs.readdir(fixture.stage)).find(name => name.startsWith('.putio-'));
+    assert.ok(namespace);
+    assert.deepEqual(await fs.readdir(path.join(fixture.stage, namespace)), []);
+    assert.deepEqual(await fs.readdir(path.join(fixture.root, namespace)), []);
+  } finally {
+    clearTimeout(cancelTimeout);
+    releaseCopy();
+    controller.abort = abort;
+    if (deferredAbort) controller.abort(...deferredAbort);
+    fs.open = open;
+  }
+});
