@@ -72,3 +72,14 @@ test('keep after dispatch does not falsely claim cancellation',async()=>{
  assert.equal((await processing).state,'in-flight'); assert.equal((await keeping).state,'in-flight');
  assert.deepEqual(x.deletes,['42']);
 });
+
+test('a cloud change during the local recheck holds removal before dispatch', async () => {
+  const fixture = setup();
+  fixture.deps.verifyLocal = async () => {
+    fixture.setFile({ ...file(), sha1: 'b'.repeat(40) });
+    return true;
+  };
+  const result = await fixture.engine.process(fixture.receipt, 1000 + week);
+  assert.equal(result.state, 'held');
+  assert.deepEqual(fixture.deletes, []);
+});

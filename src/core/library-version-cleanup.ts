@@ -93,7 +93,11 @@ export class LibraryVersionCleanup {
         if (this.keepRequested.has(this.key(receipt))) return this.save(receipt, "canceled", "Kept on put.io.");
         const inFlight = await this.save(receipt, "in-flight", "Delete outcome is unknown.");
         receipt = inFlight;
-        // Persisted intent precedes dispatch; recheck controls after the persistence boundary.
+        // The local hash may take time. Re-read the exact cloud object just before dispatch.
+        let latest: RemoteFile | null;
+        try { latest = await d.getFile(inFlight.source.id); }
+        catch { return this.save(inFlight, "held", "Source could not be rechecked before removal."); }
+        if (!latest || !sameSource(inFlight.source, latest)) return this.save(inFlight, "held", "Source is unavailable, shared, or changed.");
         if (await d.getAccount() !== receipt.accountId || !await d.allowed(inFlight)) return this.save(inFlight, "held", "Account or cleanup authorization changed.");
         if (this.keepRequested.has(this.key(inFlight))) return this.save(inFlight, "canceled", "Kept on put.io.");
         try { await d.deleteFile(receipt.source.id); } catch { return inFlight; }
