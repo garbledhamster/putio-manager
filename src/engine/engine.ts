@@ -1047,16 +1047,27 @@ export class ApplicationEngine implements EngineClient {
           if (this.state.paused || context.record.intent !== "run" || controller.signal.aborted) return;
           await verifyMediaFile(context.root, job.destination, context.record);
           if (controller.signal.aborted) return;
-          await writeMediaNfo(context.root, plan.nfo, async () => {
-            controller.signal.throwIfAborted();
-            if (this.state.paused || context.record.intent !== "run") throw new Error("Media cleanup was interrupted.");
-            await verifyMediaFile(context.root, job.destination, context.record);
-            controller.signal.throwIfAborted();
-          });
+          let nfoOccupied = false;
+          try {
+            await writeMediaNfo(context.root, plan.nfo, async () => {
+              controller.signal.throwIfAborted();
+              if (this.state.paused || context.record.intent !== "run") throw new Error("Media cleanup was interrupted.");
+              await verifyMediaFile(context.root, job.destination, context.record);
+              controller.signal.throwIfAborted();
+            });
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+            nfoOccupied = true;
+          }
           if (controller.signal.aborted || this.state.paused) return;
           const subtitles = d.media?.languages.length ? await this.collectMedia(job, d, d.mediaIdentity!, d.media.languages, context.root, controller) : undefined;
           if (controller.signal.aborted || this.state.paused) return;
-          job.media = { status: "ready", identity: d.mediaIdentity, ...(subtitles ? { subtitles } : {}) };
+          job.media = {
+            status: nfoOccupied ? "needs-review" : "ready",
+            identity: d.mediaIdentity,
+            ...(nfoOccupied ? { message: "Existing metadata was kept." } : {}),
+            ...(subtitles ? { subtitles } : {}),
+          };
         } catch { if (!controller.signal.aborted && !this.state.paused) job.media = { status: "needs-review", identity: d.mediaIdentity, message: "Media cleanup needs review." }; }
         await this.persist(); this.emit();
       })().finally(() => { this.mediaFlights.delete(job.id); if (this.mediaControllers.get(job.id) === controller) this.mediaControllers.delete(job.id); });

@@ -197,11 +197,21 @@ for (const staged of [false,true]) test(`authenticated remote automatic media su
   const close=async()=>{await client?.close();await server?.close();await engine?.close();client=server=engine=undefined;};
   t.after(async()=>{await close();await fs.rm(root,{recursive:true,force:true});});
   await connect(); await client.execute('selectDownloadRoot',['root']);
-  if(staged) await client.execute('saveSettings',[{stageDownloads:true,stagingDirectory:staging,stagingMinimumFreeBytes:0}]);
+  let existingNfo;
+  if (staged) {
+    await client.execute('saveSettings', [{ stageDownloads: true, stagingDirectory: staging, stagingMinimumFreeBytes: 0 }]);
+    const { planMedia } = require('../dist/core/media-metadata');
+    const plan = planMedia(target, file.name, { kind: 'movie', title: 'Harbor Signal', year: 2024, tmdbId: 123 });
+    existingNfo = plan.nfo[0].path;
+    await fs.mkdir(path.dirname(existingNfo), { recursive: true });
+    await fs.writeFile(existingNfo, '<movie><title>Owner metadata</title></movie>');
+  }
   await client.execute('addRule',[{folderId:'0',folderName:'Root',downloadDirectory:target,extensions:[],minSizeBytes:0,keepFolderStructure:false,media:{enabled:true,languages:['en']}}]);
   await client.execute('checkRules'); const deadline=Date.now()+5000; let job;
-  do {job=(await client.getSnapshot()).jobs[0]; if(job?.media?.status==='ready') break; if(Date.now()>deadline) throw Error('timeout '+JSON.stringify(job)); await new Promise(resolve=>setTimeout(resolve,15));} while(true);
+  do {job=(await client.getSnapshot()).jobs[0]; if(job?.media?.subtitles?.en) break; if(Date.now()>deadline) throw Error('timeout '+JSON.stringify(job)); await new Promise(resolve=>setTimeout(resolve,15));} while(true);
   assert.equal(job.media.subtitles.en.status,'partial'); assert.equal(job.media.subtitles.en.saved,1); assert.deepEqual(attempts,[1,2]); assert.equal(await fs.readFile(job.destination,'utf8'),'data');
+  assert.equal(job.media.status, staged ? 'needs-review' : 'ready');
+  if (existingNfo) assert.equal(await fs.readFile(existingNfo, 'utf8'), '<movie><title>Owner metadata</title></movie>');
   const jobId=job.id, output=job.destination; await close(); await connect();
   job=(await client.getSnapshot()).jobs[0]; assert.equal(job.id,jobId);assert.equal(job.destination,output);assert.equal(job.status,'completed');
   const result=await client.execute('retryMediaSubtitles',[jobId,['en']]); assert.equal(result.subtitles.en.saved,1); assert.equal(await fs.readFile(output,'utf8'),'data');
