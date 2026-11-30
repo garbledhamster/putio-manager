@@ -509,11 +509,77 @@ for (const mode of ['local','remote']) test(`${mode}: duplicate and retry receip
 for (const mode of ['local','remote']) test(`${mode}: late canceled wake cannot revive canceled job`,async t=>{
  let now=Date.UTC(2026,0,1),pending=[];const runtime={now:()=>now,random:()=>0,delay:ms=>new Promise(resolve=>pending.push({at:now+ms,resolve})),advance(ms){now+=ms;const due=pending.filter(x=>x.at<=now);pending=pending.filter(x=>x.at>now);due.forEach(x=>x.resolve());}};let attempts=0;const f=await withEngine(t,mode,{downloadRuntime:runtime,file:{size:4},response:()=>{attempts++;return new Response('',{status:503});}});await f.client.execute('downloadFile',['1']);const job=await waiting(f.client);await new Promise(r=>setTimeout(r,30));await f.client.execute('cancelDownloads',[[job.id]]);runtime.advance(60000);await new Promise(r=>setTimeout(r,30));assert.equal((await f.client.getSnapshot()).jobs[0].status,'canceled');assert.equal(attempts,1);
 });
-for (const mode of ['local','remote']) test(`${mode}: accepted changed source followed by transient failure retains durable recovery`,async t=>{
- const runtime=controlledRuntime();let calls=0;const f=await withEngine(t,mode,{downloadRuntime:runtime,file:{size:8},response:()=>{calls++;if(calls===1)return new Response(droppedAfterPrefix(),{headers:{etag:'"v1"'}});if(calls===2)return new Response('efgh',{status:206,headers:{etag:'"v2"','content-range':'bytes 4-7/8'}});return new Response('',{status:503});}});const first=await f.client.execute('downloadFile',['1']);const waitingJob=await waiting(f.client);await assertPrefixOnDisk(f.root,waitingJob);await f.client.execute('retryDownload',[first.jobId]);assert.equal((await terminal(f.client)).status,'needs-attention');await f.client.execute('retryDownload',[first.jobId]);const job=await waiting(f.client);let record;const end=Date.now()+3000;while(Date.now()<end){const state=JSON.parse(await fs.readFile(path.join(f.dir,'state','engine.json'),'utf8'));record=state.recovery[first.jobId];if(record?.retryAt===job.retryAt)break;await new Promise(r=>setTimeout(r,10));}assert.equal(record?.intent,'run');assert.equal(record?.retryCount,1);assert.equal(record?.retryAt,job.retryAt);
+// Opening the destination while the engine renames its state file can block replacement on Windows.
+async function readScheduledRecovery(fixture, job, runtime) {
+  const deadline = Date.parse(job.retryAt);
+  const end = Date.now() + 3000;
+  while (Date.now() < end &&
+         (runtime.nextDeadline() !== deadline || fixture.retryDiagnostics(job.id, runtime).active !== 0)) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(runtime.nextDeadline(), deadline);
+  assert.equal(fixture.retryDiagnostics(job.id, runtime).active, 0);
+  const state = JSON.parse(await fs.readFile(path.join(fixture.dir, 'state', 'engine.json'), 'utf8'));
+  return state.recovery[job.id];
+}
+
+for (const mode of ['local', 'remote']) test(`${mode}: accepted changed source followed by transient failure retains durable recovery`, async t => {
+  const runtime = controlledRuntime();
+  let calls = 0;
+  const fixture = await withEngine(t, mode, {
+    downloadRuntime: runtime,
+    file: { size: 8 },
+    response: () => {
+      calls++;
+      if (calls === 1) return new Response(droppedAfterPrefix(), { headers: { etag: '"v1"' } });
+      if (calls === 2) {
+        return new Response('efgh', { status: 206, headers: { etag: '"v2"', 'content-range': 'bytes 4-7/8' } });
+      }
+      return new Response('', { status: 503 });
+    },
+  });
+  const { jobId } = await fixture.client.execute('downloadFile', ['1']);
+  const waitingJob = await waiting(fixture.client);
+  await assertPrefixOnDisk(fixture.root, waitingJob);
+  await fixture.client.execute('retryDownload', [jobId]);
+  assert.equal((await terminal(fixture.client)).status, 'needs-attention');
+  await fixture.client.execute('retryDownload', [jobId]);
+
+  const job = await waiting(fixture.client);
+  const record = await readScheduledRecovery(fixture, job, runtime);
+  assert.equal(record?.intent, 'run');
+  assert.equal(record?.retryCount, 1);
+  assert.equal(record?.retryAt, job.retryAt);
 });
-for (const mode of ['local','remote']) test(`${mode}: manual retry of legacy history creates durable recovery`,async t=>{
- const runtime=controlledRuntime();let attempts=0;const f=await withEngine(t,mode,{downloadRuntime:runtime,file:{size:4},response:()=>{attempts++;return new Response('',{status:503});}});const first=await f.client.execute('downloadFile',['1']);await waiting(f.client);await f.restart(async()=>{const file=path.join(f.dir,'state','engine.json');const state=JSON.parse(await fs.readFile(file,'utf8'));delete state.recovery[first.jobId];await fs.writeFile(file,JSON.stringify(state));});assert.equal((await f.client.getSnapshot()).jobs[0].status,'interrupted');await f.client.execute('retryDownload',[first.jobId]);const job=await waiting(f.client);let record;const end=Date.now()+3000;while(Date.now()<end){const state=JSON.parse(await fs.readFile(path.join(f.dir,'state','engine.json'),'utf8'));record=state.recovery[first.jobId];if(record?.retryAt===job.retryAt)break;await new Promise(r=>setTimeout(r,10));}assert.equal(record?.intent,'run');assert.equal(record?.retryCount,1);assert.equal(record?.retryAt,job.retryAt);assert.equal(attempts,2);
+
+for (const mode of ['local', 'remote']) test(`${mode}: manual retry of legacy history creates durable recovery`, async t => {
+  const runtime = controlledRuntime();
+  let attempts = 0;
+  const fixture = await withEngine(t, mode, {
+    downloadRuntime: runtime,
+    file: { size: 4 },
+    response: () => {
+      attempts++;
+      return new Response('', { status: 503 });
+    },
+  });
+  const { jobId } = await fixture.client.execute('downloadFile', ['1']);
+  await waiting(fixture.client);
+  await fixture.restart(async () => {
+    const file = path.join(fixture.dir, 'state', 'engine.json');
+    const state = JSON.parse(await fs.readFile(file, 'utf8'));
+    delete state.recovery[jobId];
+    await fs.writeFile(file, JSON.stringify(state));
+  });
+  assert.equal((await fixture.client.getSnapshot()).jobs[0].status, 'interrupted');
+  await fixture.client.execute('retryDownload', [jobId]);
+
+  const job = await waiting(fixture.client);
+  const record = await readScheduledRecovery(fixture, job, runtime);
+  assert.equal(record?.intent, 'run');
+  assert.equal(record?.retryCount, 1);
+  assert.equal(record?.retryAt, job.retryAt);
+  assert.equal(attempts, 2);
 });
 for (const mode of ['local','remote']) test(`${mode}: failed manual retry save does not start a request`,async t=>{
  const runtime=controlledRuntime();let attempts=0,failed=false;const f=await withEngine(t,mode,{downloadRuntime:runtime,file:{size:4},response:()=>{attempts++;return new Response('',{status:503});}});const first=await f.client.execute('downloadFile',['1']);await waiting(f.client);const rename=fs.rename;fs.rename=async(from,to)=>{if(!failed&&String(to).endsWith('engine.json')){const state=JSON.parse(await fs.readFile(from,'utf8'));if(state.jobs.some(j=>j.id===first.jobId&&j.status==='queued')){failed=true;throw Object.assign(new Error('fixture'),{code:'EIO'});}}return rename(from,to);};t.after(()=>{fs.rename=rename});await f.client.execute('retryDownload',[first.jobId]).catch(()=>{});await new Promise(r=>setTimeout(r,100));const job=(await f.client.getSnapshot()).jobs[0];assert.equal(job.status,'needs-attention');assert.equal(attempts,1);
@@ -569,9 +635,59 @@ for(const mode of ['local','remote']) test(`${mode}: paused close failure preven
 for(const mode of ['local','remote']) test(`${mode}: uncertain close survives engine recreation without discard`,async t=>{
  const runtime=controlledRuntime();const open=fs.open;fs.open=async(...args)=>{const h=await open(...args);if(String(args[0]).endsWith('.download')&&args[1]==='wx'){const close=h.close.bind(h);h.close=async()=>{await close();throw Object.assign(new Error('fixture close failure'),{code:'EIO'});};}return h;};t.after(()=>{fs.open=open});const f=await withEngine(t,mode,{downloadRuntime:runtime,file:{size:8},response:()=>new Response(new ReadableStream({start(c){c.enqueue(new TextEncoder().encode('abcd'));}}),{headers:{etag:'"v1"'}})});const first=await f.client.execute('downloadFile',['1']);const end=Date.now()+3000;while(Date.now()<end){const job=(await f.client.getSnapshot()).jobs[0];if(job?.bytesReceived===4)break;await new Promise(r=>setTimeout(r,10));}await f.client.execute('cancelDownloads',[[first.jobId]]).catch(()=>{});const before=JSON.parse(await fs.readFile(path.join(f.dir,'state','engine.json'),'utf8'));const partial=before.recovery[first.jobId].partial;await f.restart();const job=(await f.client.getSnapshot()).jobs[0];assert.equal(job.status,'needs-attention');assert.equal(await fs.readFile(path.join(f.root,partial),'utf8'),'abcd');const state=JSON.parse(await fs.readFile(path.join(f.dir,'state','engine.json'),'utf8'));assert.equal(state.recovery[first.jobId].intent,'canceled');assert.match(state.recovery[first.jobId].closeUncertainProcess,/^[0-9a-f-]{36}$/i);await assert.rejects(f.client.execute('retryDownload',[first.jobId]));runtime.advance(60000);await new Promise(r=>setTimeout(r,30));assert.equal((await f.client.getSnapshot()).jobs[0].status,'needs-attention');assert.equal(await fs.readFile(path.join(f.root,partial),'utf8'),'abcd');
 });
-for(const mode of ['local','remote']) for(const intent of ['run','paused','canceled']) test(`${mode}: new process clears prior uncertain close for ${intent} intent`,async t=>{
- const os=require('node:os'),{fork}=require('node:child_process');const dir=await fs.mkdtemp(path.join(os.tmpdir(),'uncertain-process-'));await fs.mkdir(path.join(dir,'root'));t.after(()=>fs.rm(dir,{recursive:true,force:true}));const child=fork(path.join(__dirname,'helpers','close-uncertain-child.cjs'),[dir,mode,intent],{stdio:['ignore','ignore','ignore','ipc']});t.after(()=>child.kill());let id;child.on('message',m=>{id=m.id});const code=await new Promise(resolve=>child.once('exit',resolve));assert.equal(code,0);assert.ok(id);const {start}=require('./helpers/stop-restart-child.cjs');const x=await start(dir,mode);t.after(async()=>{if(x.server){await x.client.close();await x.server.close();}await x.engine.close();});const job=(await x.client.getSnapshot()).jobs[0];assert.equal(job.id,id);assert.equal(job.status,intent==='run'?'needs-attention':intent);await new Promise(r=>setTimeout(r,50));assert.equal((await x.client.getSnapshot()).jobs[0].status,job.status);await assert.rejects(fs.lstat(path.join(dir,'root','file.bin')),{code:'ENOENT'});if(intent==='run'){const result=await x.client.execute('retryDownload',[id]).catch(()=>undefined);assert.equal(result?.jobId,id);const done=await terminal(x.client);assert.equal(done.status,'completed');assert.equal(await fs.readFile(path.join(dir,'root','file.bin'),'utf8'),'abcdefgh');}
-});
+for (const mode of ['local', 'remote']) for (const intent of ['run', 'paused', 'canceled']) test(
+  `${mode}: new process clears prior uncertain close for ${intent} intent`, async t => {
+    const { fork } = require('node:child_process');
+    const { once } = require('node:events');
+    const tempRoot = await fs.realpath(require('node:os').tmpdir());
+    const dir = await fs.mkdtemp(path.join(tempRoot, 'uncertain-process-'));
+    assert.equal(path.dirname(dir), tempRoot);
+
+    let child;
+    let restarted;
+    t.after(async () => {
+      if (child?.pid && child.exitCode === null && child.signalCode === null) {
+        const exited = once(child, 'exit');
+        child.kill();
+        await exited;
+      }
+      if (restarted) {
+        if (restarted.server) {
+          await restarted.client.close();
+          await restarted.server.close();
+        }
+        await restarted.engine.close();
+      }
+      await fs.rm(dir, { recursive: true, force: true });
+    });
+
+    await fs.mkdir(path.join(dir, 'root'));
+    child = fork(path.join(__dirname, 'helpers', 'close-uncertain-child.cjs'), [dir, mode, intent],
+      { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+    let id;
+    child.on('message', message => { id = message.id; });
+    const [code] = await once(child, 'exit');
+    assert.equal(code, 0);
+    assert.ok(id);
+
+    const { start } = require('./helpers/stop-restart-child.cjs');
+    restarted = await start(dir, mode);
+    const { client } = restarted;
+    const job = (await client.getSnapshot()).jobs[0];
+    assert.equal(job.id, id);
+    assert.equal(job.status, intent === 'run' ? 'needs-attention' : intent);
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal((await client.getSnapshot()).jobs[0].status, job.status);
+    const destination = path.join(dir, 'root', 'file.bin');
+    await assert.rejects(fs.lstat(destination), { code: 'ENOENT' });
+    if (intent === 'run') {
+      const result = await client.execute('retryDownload', [id]);
+      assert.equal(result.jobId, id);
+      assert.equal((await terminal(client)).status, 'completed');
+      assert.equal(await fs.readFile(destination, 'utf8'), 'abcdefgh');
+    }
+  },
+);
 for(const mode of ['local','remote']) test(`${mode}: malformed close owner remains attention without discard`,async t=>{
  const runtime=controlledRuntime();const open=fs.open;fs.open=async(...args)=>{const h=await open(...args);if(String(args[0]).endsWith('.download')&&args[1]==='wx'){const close=h.close.bind(h);h.close=async()=>{await close();throw Object.assign(new Error('fixture close failure'),{code:'EIO'});};}return h;};t.after(()=>{fs.open=open});const f=await withEngine(t,mode,{downloadRuntime:runtime,file:{size:8},response:()=>new Response(new ReadableStream({start(c){c.enqueue(new TextEncoder().encode('abcd'));}}),{headers:{etag:'"v1"'}})});const first=await f.client.execute('downloadFile',['1']);const end=Date.now()+3000;while(Date.now()<end){if((await f.client.getSnapshot()).jobs[0]?.bytesReceived===4)break;await new Promise(r=>setTimeout(r,10));}await f.client.execute('cancelDownloads',[[first.jobId]]).catch(()=>{});let partial;await f.restart(async()=>{const file=path.join(f.dir,'state','engine.json'),state=JSON.parse(await fs.readFile(file,'utf8')),record=state.recovery[first.jobId];partial=record.partial;delete record.closeUncertainProcess;record.closeUncertainProcess='invalid';await fs.writeFile(file,JSON.stringify(state));});assert.equal((await f.client.getSnapshot()).jobs[0].status,'needs-attention');assert.equal(await fs.readFile(path.join(f.root,partial),'utf8'),'abcd');
 });
