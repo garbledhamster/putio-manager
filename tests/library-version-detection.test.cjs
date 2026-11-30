@@ -88,3 +88,110 @@ test('an episode token on an unrelated filename cannot establish identity', asyn
   await fs.writeFile(path.join(path.dirname(input.canonicalPath), 'Unrelated S01E02.mkv'), 'video');
   assert.equal(await findLibraryCopy(input), undefined);
 });
+
+test('discovers a byte-identical unmanaged movie without provider metadata or history', async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'putio-discovery-')));
+  t.after(() => fs.rm(root, {recursive:true, force:true}));
+  await fs.mkdir(path.join(root, 'Movies'));
+  const existing = path.join(root, 'Movies', 'Fixture (2024) - 1080p.mkv');
+  await fs.writeFile(existing, 'video');
+  const progress = [];
+  const found = await findLibraryCopy({root, incoming:file('Fixture.2024.1080p.WEB-DL.mkv'), onProgress: p => progress.push(p)});
+  assert.equal(found?.exact, true);
+  assert.equal(found.copy.path, existing);
+  assert.ok(progress.some(p => p.phase === 'scanning'));
+  assert.ok(progress.some(p => p.phase === 'comparing'));
+});
+test('discovery keeps uncertain identity in review and excludes different titles, remakes and episodes', async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'putio-discovery-')));
+  t.after(() => fs.rm(root, {recursive:true, force:true}));
+  await fs.writeFile(path.join(root, 'Harbor (2023).mkv'), 'video');
+  await fs.writeFile(path.join(root, 'Harbor Lights (2024).mkv'), 'video');
+  assert.equal(await findLibraryCopy({root,incoming:file('Harbor.2024.mkv')}), undefined);
+  await fs.writeFile(path.join(root, 'Harbor (2024).mkv'), 'other');
+  assert.deepEqual(await findLibraryCopy({root,incoming:file('Harbor.2024.mkv')}), {review:true});
+});
+test('reports an inaccessible library root as unavailable', async t => {
+  const root = path.join(os.tmpdir(), `putio-absent-${crypto.randomUUID()}`);
+  assert.deepEqual(await findLibraryCopy({root,incoming:file('Harbor.2024.mkv')}), {review:true, unavailable:true});
+});
+
+test('discovery distinguishes episodes and treats different cuts as review', async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'putio-discovery-')));
+  t.after(() => fs.rm(root, {recursive:true, force:true}));
+  await fs.mkdir(path.join(root, 'Harbor', 'Season 01'), {recursive:true});
+  await fs.writeFile(path.join(root, 'Harbor', 'Season 01', 'Harbor - S01E03.mkv'), 'video');
+  assert.equal(await findLibraryCopy({root,incoming:file('Harbor.S01E02.mkv')}), undefined);
+  await fs.writeFile(path.join(root, 'Harbor', 'Season 01', 'Harbor - S01E02.mkv'), 'video');
+  assert.equal((await findLibraryCopy({root,incoming:file('Harbor.S01E02.mkv')})).exact, true);
+  await fs.writeFile(path.join(root, 'Harbor', 'Season 01', 'Harbor - S01E02 - Extended.mkv'), 'video');
+  assert.deepEqual(await findLibraryCopy({root,incoming:file('Harbor.S01E02.mkv')}), {review:true});
+});
+test('discovery reports bounded traversal as incomplete', async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'putio-discovery-')));
+  t.after(() => fs.rm(root, {recursive:true, force:true}));
+  await Promise.all(Array.from({length: 501}, (_, i) => fs.mkdir(path.join(root, `dir-${i}`))));
+  assert.deepEqual(await findLibraryCopy({root,incoming:file('Harbor.2024.mkv')}), {review:true, unavailable:true});
+});
+
+test('progress counts each library directory and video once, excluding private workspaces', async t => {
+  const input = await fixture(t);
+  await fs.mkdir(path.join(input.root, '.putio-replacement-test'));
+  await fs.writeFile(path.join(input.root, '.putio-replacement-test', 'Harbor (2024).mkv'), 'video');
+  const progress = [];
+  const result = await findLibraryCopy({...input, onProgress: p => progress.push(p)});
+  assert.equal(result.exact, true);
+  const last = progress.at(-1);
+  assert.equal(last.directories, path.relative(input.root, path.dirname(input.canonicalPath)) ? 2 : 1);
+  assert.equal(last.files, 1);
+});
+
+
+test('a matching provider tag corroborates a noncanonical version without claiming identical bytes', async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'putio-discovery-')));
+  t.after(() => fs.rm(root, {recursive:true, force:true}));
+  const other = path.join(root, 'Harbor (2024) [tmdbid-42] - 1080p.mkv');
+  await fs.writeFile(other, 'different');
+  const found = await findLibraryCopy({root,incoming:file('Harbor.2024.mkv'),mediaIdentity:movie});
+  assert.equal(found?.exact, false);
+  assert.deepEqual(found.copy.identity, movie);
+});
+
+test('conflicting provider tags cannot corroborate a legacy version', async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'putio-discovery-')));
+  t.after(() => fs.rm(root, {recursive:true, force:true}));
+  const legacy = path.join(root, 'Harbor (2024) [tmdbid-99].mkv');
+  await fs.writeFile(legacy, 'different');
+  assert.deepEqual(await findLibraryCopy({root,incoming:file('Harbor.2024.mkv'),mediaIdentity:movie}), {review:true});
+});
+
+test('finishes discovery before comparing plausible files', async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'putio-discovery-')));
+  t.after(() => fs.rm(root, {recursive:true, force:true}));
+  await fs.mkdir(path.join(root, 'Movies'));
+  await fs.writeFile(path.join(root, 'Movies', 'Harbor (2024).mkv'), 'video');
+  const phases = [];
+  const found = await findLibraryCopy({root,incoming:file('Harbor.2024.mkv'),onProgress:p => phases.push(p.phase)});
+  assert.equal(found.exact, true);
+  assert.ok(phases.indexOf('comparing') > phases.lastIndexOf('scanning'));
+});
+
+test('legacy episode folder identity corroborates the matching season and episode', async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'putio-discovery-')));
+  t.after(() => fs.rm(root, {recursive:true, force:true}));
+  const dir = path.join(root, 'Harbor (2024) [tmdbid-42]', 'Season 01');
+  await fs.mkdir(dir, {recursive:true});
+  await fs.writeFile(path.join(dir, 'Harbor S01E02 - Arrival.mkv'), 'different');
+  const identity = {kind:'episode',title:'Harbor',year:2024,tmdbId:42,season:1,episode:2};
+  const found = await findLibraryCopy({root,incoming:file('Harbor.S01E02.mkv'),mediaIdentity:identity});
+  assert.equal(found?.exact, false);
+  assert.deepEqual(found.copy.identity, identity);
+  const wrong = {...identity, season:2};
+  assert.deepEqual(await findLibraryCopy({root,incoming:file('Harbor.S01E02.mkv'),mediaIdentity:wrong}), {review:true});
+});
+test('too many plausible copies leave the scan incomplete', async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'putio-discovery-')));
+  t.after(() => fs.rm(root, {recursive:true, force:true}));
+  await Promise.all(Array.from({length:25}, (_,i) => fs.writeFile(path.join(root, `Harbor (2024) - ${i}.mkv`), 'video')));
+  assert.deepEqual(await findLibraryCopy({root,incoming:file('Harbor.2024.mkv')}), {review:true,unavailable:true});
+});

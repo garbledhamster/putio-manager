@@ -1,4 +1,12 @@
 import { createServer, Server } from "node:http";
+import { createHash } from "node:crypto";
+
+export const libraryFixtureBytes = "generated library duplicate";
+const libraryFixtureFile = {
+  id: 17, parent_id: 0, name: "Library.Signal.2024.1080p.mkv", size: Buffer.byteLength(libraryFixtureBytes),
+  file_type: "FILE", content_type: "video/x-matroska",
+  sha1: createHash("sha1").update(libraryFixtureBytes).digest("hex"),
+};
 
 export const mediaFixtureTransport: typeof fetch = async (input, init) => {
   const address = new URL(input instanceof Request ? input.url : String(input));
@@ -99,9 +107,13 @@ export async function startFixture(): Promise<{
       return;
     }
     switch (url.pathname) {
+      case "/v2/account/info":
+        send({ status: "OK", info: { user_id: 12345 } });
+        break;
       case "/v2/files/list": {
         const parent = url.searchParams.get("parent_id");
-        send({ files: [folder, file, ...destinationFolders].filter(item => String(item.parent_id) === parent) });
+        const mediaScenario = process.argv.includes("--media-only") ? [libraryFixtureFile] : [];
+        send({ files: [folder, file, ...destinationFolders, ...mediaScenario].filter(item => String(item.parent_id) === parent) });
         break;
       }
       case "/v2/files/move": {
@@ -129,6 +141,9 @@ export async function startFixture(): Promise<{
         break;
       case "/v2/files/15/url":
         send({ url: root + "/unknown-blob" });
+        break;
+      case "/v2/files/17":
+        send({ file: libraryFixtureFile });
         break;
       case "/v2/files/6":
         send({ file: { id: 6, parent_id: 0, name: "finalizing.bin", size: 4, file_type: "FILE", content_type: "application/octet-stream" } });

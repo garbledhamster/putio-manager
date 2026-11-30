@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import type { BrowserWindow } from "electron";
 import { RemoteEngine } from "../remote/client";
 import { validateAccountLink } from "../shared";
-import { folderDeleteCount, releaseWaitingFixture, submittedTransferParents } from "./smoke-fixture";
+import { folderDeleteCount, libraryFixtureBytes, releaseWaitingFixture, submittedTransferParents } from "./smoke-fixture";
 import { presentUserError } from "../messages/user-messages";
 
 /** Exercises the real renderer and preload bridge against the isolated smoke fixture. */
@@ -191,10 +191,48 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
     await click("#downloads-edit-media");
     await waitFor(`document.querySelector('#dialog')?.open && !!document.querySelector('#dialog-media-match')`, "Downloads media editor");
     await evaluate(`(() => { const select = document.querySelector('#dialog-media-match'); select.value = 'rename'; select.dispatchEvent(new Event('change', {bubbles:true})); })()`);
-    await input("#dialog-media-filename", "Harbor Signal.mkv");
+    await input("#dialog-media-filename", "Reviewed/Harbor Signal.mkv");
+    await evaluate(`document.querySelector('#dialog-media-filename').dispatchEvent(new Event('change', {bubbles:true}))`);
+    if (!await evaluate<boolean>(`document.querySelector('#dialog-media-filename').value === 'Reviewed/Harbor Signal.mkv'`)) throw new Error("The edited media destination did not persist in the dialog.");
     await click("#dialog-submit");
     await waitFor(`window.putio.getState().then(s => s.jobs.some(j => j.id === ${JSON.stringify(mediaJob)} && j.destination.endsWith('Harbor Signal.mkv') && j.media?.status === 'ready'))`, "manual media rename saved");
     fixtureStage = "scenario";
+  };
+  const exerciseLiveLibraryCheck = async (label: string) => {
+    fixtureStage = `library-check-${label}`;
+    const root = await fs.realpath(await evaluate<string>("window.putio.getState().then(s => s.settings.downloadDirectory)"));
+    const movies = path.join(root, "Movies");
+    await mkdir(movies, { recursive: true });
+    await writeFile(path.join(movies, "Library Signal (2024) - WEB-DL.mkv"), libraryFixtureBytes);
+    const openDirectory = fs.opendir;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let reading = false;
+    fs.opendir = async (directory, options) => {
+      if (directory === movies) { reading = true; await gate; }
+      return openDirectory(directory, options);
+    };
+    try {
+      await click("#nav-files");
+      await click("#files-refresh");
+      await click('[data-file-id="17"]');
+      await click("#files-download");
+      await click("#dialog-version-protection");
+      await evaluate("document.querySelector('#dialog-deletion').value = 'false'");
+      await click("#dialog-submit");
+      await click("#nav-downloads");
+      await waitFor("document.querySelector('#library-check')?.textContent.includes('Checking library folders')", "live library check");
+      const waitUntil = Date.now() + 10000;
+      while (!reading && Date.now() < waitUntil) await new Promise(resolve => setTimeout(resolve, 30));
+      if (!reading) throw new Error("The library folder was not opened during the live check.");
+      await waitFor("document.querySelector('#library-check')?.textContent.includes('Checking library folders') && !document.querySelector('#downloads-table')?.textContent.includes('Library.Signal.2024.1080p.mkv')", "live check before a result exists");
+      await capture(`library-check-${label}-running`);
+    } finally {
+      fs.opendir = openDirectory;
+      release();
+    }
+    await waitFor("document.querySelector('#library-check')?.textContent.includes('Found a verified copy') && document.querySelector('#downloads-table')?.textContent.includes('Already downloaded')", "visible duplicate outcome");
+    await capture(`library-check-${label}-found`);
   };
   if (process.argv.includes("--media-only")) {
     fixtureStage = "media-packaged-setup";
@@ -221,20 +259,27 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
     await waitFor("document.querySelector('#dialog-media-enabled')?.checked && document.querySelector('#dialog-media-languages-en')?.checked && document.querySelector('#dialog-media-languages-es')?.checked && document.querySelector('#dialog-version-protection')?.checked", "saved media and version settings in Auto Downloads");
     await click("#dialog-cancel");
     await waitFor("!document.querySelector('#dialog')?.open", "rule editor closed");
+    await exerciseLiveLibraryCheck("local");
     await exerciseMediaEditor();
     await click("#nav-settings");
     await click("#settings-tab-downloads");
     await evaluate(`document.querySelector("#media-tmdb-token").closest("details").querySelector("summary").click()`);
     await click("#media-get-key-tmdb");
     await click("#media-get-key-openSubtitles");
+    if (!await evaluate<boolean>("document.querySelector('#media-tmdb-token')?.type === 'password' && document.querySelector('#media-open-subtitles-key')?.type === 'password'")) throw new Error("Provider fields are not masked.");
     await input("#media-tmdb-token", "fixture-media");
+    await input("#media-open-subtitles-key", "fixture-local-subtitle-key");
     await click("#media-save-providers");
-    await waitFor("window.putio.getState().then(s => s.mediaProviders?.metadata)", "generated metadata credential ready");
+    await waitFor("window.putio.getState().then(s => s.mediaProviders?.metadata && s.mediaProviders?.subtitles && !/fixture-media|fixture-local-subtitle-key/.test(JSON.stringify(s)))", "Local provider readiness without credential values");
+    await waitFor("!document.querySelector('#media-tmdb-token')?.value && !document.querySelector('#media-open-subtitles-key')?.value", "Local provider fields reset after save");
     await click("#nav-downloads");
     const id = await evaluate<string>("window.putio.getState().then(s => s.jobs.find(j => j.fileId === '15').id)");
     await click(`[data-job-id="${id}"]`);
     await click("#downloads-edit-media");
     await waitFor("document.querySelector('#dialog-media-match')?.value === '0' && document.querySelector('#dialog-fields')?.textContent.includes('TMDB movie 833900')", "matched preview and Jellyfin destination");
+    if (!await evaluate<boolean>(`document.querySelector('#dialog-media-filename').value.includes('Harbor Signal')`)) throw new Error("The matched destination was not suggested.");
+    await input("#dialog-media-filename", "Curated/Harbor Signal 2024.mkv");
+    if (!await evaluate<boolean>(`document.querySelector('#dialog-media-filename-detail')?.textContent.includes('Curated') && document.querySelector('#dialog-media-filename-detail')?.textContent.includes('Harbor Signal 2024.mkv')`)) throw new Error("The destination preview did not follow the edited path.");
     await capture("media-editor-default");
     await resizeContextViewport(640, 560);
     await waitFor(`(() => { const d = document.querySelector("#dialog"); const r = d.getBoundingClientRect(); const f = document.querySelector("#dialog-submit").getBoundingClientRect(); document.querySelector("#dialog-media-match").focus(); return d.open && r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight && f.bottom <= r.bottom && document.activeElement.id === "dialog-media-match"; })()`, "narrow media editor and keyboard focus");
@@ -242,8 +287,47 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
     await click("#dialog-submit");
     await waitFor("window.putio.getState().then(s => s.jobs.some(j => j.fileId === '15' && j.media?.identity?.tmdbId === 833900 && j.media?.status === 'ready'))", "confirmed media match");
     const destination = await evaluate<string>("window.putio.getState().then(s => s.jobs.find(j => j.fileId === '15').destination)");
+    if (!destination.endsWith(path.join("Curated", "Harbor Signal 2024.mkv"))) throw new Error("The edited media destination was not saved.");
     const nfo = await fs.readFile(destination.replace(/\.mkv$/, ".nfo"), "utf8");
     if (!nfo.includes("<title>Harbor Signal</title>")) throw new Error("Generated movie NFO is missing the title.");
+
+    fixtureStage = "media-clear-lists";
+    await click("#nav-transfers");
+    await waitFor("document.querySelector('[data-transfer-id=\"16\"]')", "completed transfer row");
+    await click("#transfers-clear");
+    await waitFor("!document.querySelector('[data-transfer-id=\"16\"]') && document.querySelector('[data-transfer-id=\"3\"]')", "only completed transfer dismissed");
+    await click("#transfers-refresh");
+    await waitFor("!document.querySelector('[data-transfer-id=\"16\"]') && document.querySelector('[data-transfer-id=\"3\"]')", "transfer dismissal after refresh");
+    await capture("transfers-cleared");
+    await click("#nav-downloads");
+    await waitFor(`document.querySelector('[data-job-id="${id}"]')`, "download still visible after clearing transfers");
+    await click("#downloads-clear");
+    await waitFor(`!document.querySelector('[data-job-id="${id}"]')`, "completed download dismissed");
+    if (!(await fs.stat(destination)).isFile()) throw new Error("Clearing the list removed a completed download.");
+    await capture("downloads-cleared");
+
+    fixtureStage = "media-remote-setup";
+    const other = new RemoteEngine(remote);
+    try {
+      await other.execute("selectDownloadRoot", ["fixture"]);
+      await evaluate(`window.putio.configureRemote(${JSON.stringify({ ...remote, label: "Generated Remote" })})`);
+      await evaluate("window.putio.selectEngine('remote')");
+      await waitFor("document.querySelector('#engine-status')?.textContent.includes('Remote · Online')", "authenticated Remote engine");
+      await exerciseLiveLibraryCheck("remote");
+      await click("#nav-settings");
+      await click("#settings-tab-downloads");
+      await evaluate("document.querySelector('#media-tmdb-token')?.closest('details')?.querySelector('summary')?.click()");
+      await waitFor("window.putio.getState().then(s => !s.mediaProviders?.metadata && !s.mediaProviders?.subtitles && s.mediaCredentialsEditable)", "Remote credential fields start empty");
+      await click("#media-get-key-tmdb");
+      await click("#media-get-key-openSubtitles");
+      await input("#media-tmdb-token", "fixture-remote-metadata-key");
+      await input("#media-open-subtitles-key", "fixture-remote-subtitle-key");
+      await click("#media-save-providers");
+      await waitFor("window.putio.getState().then(s => s.mediaProviders?.metadata && s.mediaProviders?.subtitles && !/fixture-remote-(metadata|subtitle)-key/.test(JSON.stringify(s)))", "Remote provider readiness without credential values");
+      await waitFor("document.querySelector('#media-provider-settings')?.open && [...document.querySelectorAll('#media-provider-settings p')].filter(p => p.textContent.includes('Credential saved')).length === 2", "visible provider readiness after save");
+      await evaluate("document.querySelector('#media-provider-settings').scrollIntoView({block:'start'})");
+      await capture("remote-provider-settings");
+    } finally { await other.close(); }
     return;
   }
   // Verify the file renderer exposes clipboard writing, then intercept all writes.

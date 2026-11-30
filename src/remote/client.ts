@@ -30,6 +30,7 @@ export class RemoteEngine implements EngineClient {
         if (res.status === 404) throw new RemoteRequestError("Remote engine version is incompatible. Update the remote server before using it.");
         let code = ""; try { const body: any = await res.json(); if (body && body.ok === false && typeof body.error?.code === "string") code = body.error.code; } catch { /* use generic error */ }
         if (code === "move_rejected") throw new RemoteRequestError("put.io could not move the item to this folder.");
+        if (code === "library_unavailable") throw new RemoteRequestError("The selected library folder is unavailable.");
         const messages: Record<string, string> = { unauthorized: "Remote authorization failed.", conflict: "The remote engine cannot perform this action in its current state.", invalid_command: "The remote engine rejected the command or its settings.", invalid_request: "The remote engine rejected the request.", account_auth: "The server account needs authorization or validation.", provider_unavailable: "The server could not contact put.io or complete the request.", busy: "The remote engine is busy.", media_stale: "Media preview is stale; preview again.", media_unavailable: "Media job is not available for editing.", media_input: "Invalid media edit.", media_connection: "Use an SSH tunnel or server credential files to save media credentials." };
         throw new RemoteRequestError(messages[code] || "Remote engine request failed.");
       }
@@ -51,7 +52,7 @@ export class RemoteEngine implements EngineClient {
     const protectedDownload = command === "downloadFile" && (args[1] as { versionProtection?: boolean } | undefined)?.versionProtection === true;
     if ((versionAction || protectedDownload) && !snapshot.libraryVersionSupported) throw new Error("Update the remote engine to manage library versions.");
     if ((media || command === "saveMediaProviders") && !snapshot.mediaSupported) throw new Error("Update the remote engine to edit media.");
-    return this.request("/v2/commands", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ command, args, requestId }), ...(command === "saveMediaProviders" ? { redirect: "error" as const } : {}) }, media || versionAction || protectedDownload ? 90000 : 15000);
+    return this.request("/v2/commands", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ command, args, requestId }), ...(command === "saveMediaProviders" ? { redirect: "error" as const } : {}) }, media || versionAction || protectedDownload || command === "checkRules" ? 90000 : 15000);
   }
   subscribe(listener: (snapshot: EngineSnapshot) => void, onError?: (error: Error) => void) {
     const controller = new AbortController(); this.controllers.add(controller);

@@ -1,6 +1,22 @@
 export type LibraryVersionState = "already-downloaded" | "kept-existing" | "checking" | "needs-review" | "upgraded" | "restored" | "overridden";
 export type LibraryCleanupState = "scheduled" | "held" | "removed" | "kept" | "unknown";
 
+const libraryCheckPhases = ["scanning", "comparing", "already-downloaded", "kept-existing", "no-match",
+  "needs-review", "unavailable", "staging", "stopped"] as const;
+export interface LibraryCheck {
+  phase: (typeof libraryCheckPhases)[number];
+  directories: number;
+  files: number;
+  candidates: number;
+}
+
+export function isLibraryCheck(value: unknown): value is LibraryCheck {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const check = value as LibraryCheck;
+  return Object.keys(check).length === 4 && libraryCheckPhases.includes(check.phase) &&
+    [check.directories, check.files, check.candidates].every(count => Number.isSafeInteger(count) && count >= 0);
+}
+
 export interface LibraryVersionDecision {
   state: LibraryVersionState;
   reason?: string;

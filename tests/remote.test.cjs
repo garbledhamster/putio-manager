@@ -115,3 +115,8 @@ test('remote client rejects malformed cleanupPending snapshot',async t=>{
 
 for(const [field,value] of [['stageDownloads','yes'],['stagingDirectory',7],['stagingMaxBytes',0],['stagingMinimumFreeBytes',-1]]) test(`remote snapshot rejects invalid ${field}`,()=>{const {isSnapshot}=require('../dist/remote/protocol');const valueSnapshot=snapshot();valueSnapshot.settings[field]=value;assert.equal(isSnapshot(valueSnapshot),false);});
 test('remote snapshot accepts an older server without staging settings',()=>{const {isSnapshot}=require('../dist/remote/protocol');const old=snapshot();delete old.settings.stageDownloads;delete old.settings.stagingDirectory;delete old.settings.stagingMaxBytes;delete old.settings.stagingMinimumFreeBytes;assert.equal(isSnapshot(old),true);});
+test('remote snapshots reject malformed clear-list capability', () => {
+ const {isSnapshot}=require('../dist/remote/protocol');
+ assert.equal(isSnapshot({...snapshot(),clearListsSupported:'yes'}),false);
+ assert.equal(isSnapshot({...snapshot(),clearListsSupported:true}),true);
+});

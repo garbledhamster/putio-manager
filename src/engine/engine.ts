@@ -18,7 +18,7 @@ import { captureLibraryFile, findLibraryCopy, verifyLibraryFile, type LibraryCop
 import { checkLibraryPlayback, compareLibraryVersions, fingerprintLibraryVideo, probeLibraryVideo, probeOriginalVideoPrefix, type LibraryVersionReason } from "../core/library-version-quality";
 import { LibraryVersionCleanup, createCleanupReceipt, type CleanupDisposition, type CleanupReceipt } from "../core/library-version-cleanup";
 import { planLibraryReplacement, replaceLibraryCopy, restoreLibraryCopy, type LibraryReplacementIntent } from "../core/library-version-replacement";
-import type { LibraryVersionDecision } from "../library-version";
+import type { LibraryCheck, LibraryVersionDecision } from "../library-version";
 
 export interface QuiescentEngineOwner { close(): Promise<void> }
 export class EngineStartupFailure extends Error {
@@ -48,7 +48,7 @@ type Description = { versionProtection?: boolean; versionAccount?: string; versi
 type FolderCandidate = { jobId: string; folderId: string; description: Description };
 type Receipt = { fingerprint: string; jobId: string };
 type StagingProbe = { root: string; rootDev: string; rootIno: string; name: string; owned?: { dev: string; ino: string } };
-type State = { version: 1; versionCleanups?: Record<string, CleanupReceipt>; stagingProbe?: StagingProbe; id: string; paused: boolean; stagingNotice?: string; jobs: DownloadJob[]; descriptions: Record<string, Description>; receipts: Record<string, Receipt>; recovery?: Record<string, DownloadRecovery> };
+type State = { version: 1; dismissedLists?: Record<string, { downloads: string[]; transfers: string[] }>; versionCleanups?: Record<string, CleanupReceipt>; stagingProbe?: StagingProbe; id: string; paused: boolean; stagingNotice?: string; jobs: DownloadJob[]; descriptions: Record<string, Description>; receipts: Record<string, Receipt>; recovery?: Record<string, DownloadRecovery> };
 const id = (value: unknown): string => {
   if (typeof value !== "string" || !/^\d{1,20}$/.test(value)) throw new Error("Invalid remote ID.");
   return value;
@@ -70,6 +70,8 @@ export class ApplicationEngine implements EngineClient {
   private revision = 0;
   private connection: EngineSnapshot["connection"] = { status: "disconnected" };
   private scanStatus = "idle";
+  private libraryCheck?: LibraryCheck;
+  private libraryCheckEmittedAt = 0;
   private listeners = new Set<(snapshot: EngineSnapshot) => void>();
   private timer?: NodeJS.Timeout;
   private nextRuns: Record<string, number> = {};
@@ -672,19 +674,28 @@ export class ApplicationEngine implements EngineClient {
     const plan = identity ? planMedia(source.root, source.file.name, identity) : undefined;
     const history = this.versionHistory(source, identity);
     const found = await findLibraryCopy({ root: source.root, incoming: source.file, mediaIdentity: identity,
-      canonicalPath: plan?.destination, candidates: history, signal }).catch(() => ({ review: true } as const));
+      canonicalPath: plan?.destination, candidates: history, signal,
+      onProgress: ({ phase, ...counts }) => this.showLibraryCheck(phase, counts),
+    }).catch(() => ({ review: true, unavailable: true } as const));
     this.ensureOpen();
     if ((this.state.paused || this.versionPauseRequested) && !explicit) return "";
     if (tokenAtStart !== this.store.token) throw new Error("The connected account changed.");
     if (!found) return;
-    if ("review" in found) return this.saveSkippedVersion(source, jobId,
-      { state: "needs-review", reason: "An existing library copy could not be identified safely.", canDownload: true }, receipt);
+    if ("review" in found) {
+      if (found.unavailable) this.showLibraryCheck("unavailable");
+      return this.saveSkippedVersion(source, jobId, { state: "needs-review",
+        reason: found.unavailable ? "The library check could not finish. Check access to the library folders."
+          : "An existing library copy could not be identified safely.",
+        canDownload: true,
+      }, receipt);
+    }
     const copy = found.copy;
     const retainedName = path.basename(copy.path);
     if (found.exact) return this.saveSkippedVersion(source, jobId, { state: "already-downloaded", retainedName,
       reason: "The library already has this verified copy." }, receipt, copy, "duplicate");
     if (!this.libraryIdentityMatches(identity, copy.identity)) return this.saveSkippedVersion(source, jobId,
       { state: "needs-review", reason: "The edition or episode could not be confirmed.", retainedName, canDownload: true }, receipt);
+    this.showLibraryCheck("comparing");
     let workspace: string;
     try { workspace = await this.versionWorkspace(source.root, true); }
     catch { return this.saveSkippedVersion(source, jobId, { state: "needs-review", retainedName,
@@ -719,6 +730,17 @@ export class ApplicationEngine implements EngineClient {
     source.versionCandidate = { original: copy, dir: source.dir, staged: this.store.settings.stageDownloads };
     source.root = workspace;
     source.dir = path.join(workspace, jobId);
+  }
+  private showLibraryCheck(phase: LibraryCheck["phase"], counts: Omit<LibraryCheck, "phase"> = this.libraryCheck ??
+    { directories: 0, files: 0, candidates: 0 }): void {
+    const previous = this.libraryCheck?.phase;
+    const { directories, files, candidates } = counts;
+    this.libraryCheck = { phase, directories, files, candidates };
+    const now = performance.now();
+    if (previous !== phase || now - this.libraryCheckEmittedAt >= 250) {
+      this.libraryCheckEmittedAt = now;
+      this.emit();
+    }
   }
   private scheduleLibraryVersions(): void {
     if (this.closed || this.state.paused || this.versionPauseRequested || this.accepting || this.cleanupFlight || this.versionFlight || this.versionTasks.size) return;
@@ -931,10 +953,32 @@ export class ApplicationEngine implements EngineClient {
       const originalRoot = d.root;
       const relative = path.relative(originalRoot, d.dir);
       if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new Error("Download directory is outside its selected root.");
-      d.root = await this.validateDirectory(originalRoot);
+      const protectedVideo = !!d.versionProtection && !d.zip && isMediaVideo(d.file.name);
+      if (protectedVideo) this.showLibraryCheck("scanning", { directories: 0, files: 0, candidates: 0 });
+      try { d.root = await this.validateDirectory(originalRoot); }
+      catch (error) {
+        if (protectedVideo) {
+          this.showLibraryCheck("unavailable");
+          throw new Error("The selected library folder is unavailable.");
+        }
+        throw error;
+      }
       d.dir = path.join(d.root, relative);
       const proposed = randomUUID();
-      const version = await this.inspectLibraryVersion(d, proposed, receipt, explicit);
+      let version: string | undefined;
+      try { version = await this.inspectLibraryVersion(d, proposed, receipt, explicit); }
+      catch (error) {
+        if (protectedVideo) this.showLibraryCheck("stopped");
+        throw error;
+      }
+      if (protectedVideo && this.libraryCheck?.phase !== "unavailable") {
+        const state = this.queue.jobs.find(job => job.id === version)?.libraryVersion?.state;
+        const outcome = state === "already-downloaded" || state === "kept-existing" ? state
+          : version === "" ? "stopped"
+          : version !== undefined ? "needs-review"
+          : d.versionCandidate ? "staging" : "no-match";
+        this.showLibraryCheck(outcome);
+      }
       if (version !== undefined) return version;
       if (this.store.settings.stageDownloads) {
         const stage = this.roots.length ? this.stagingRoot : await this.validateDirectory(this.store.settings.stagingDirectory);
@@ -1150,7 +1194,46 @@ export class ApplicationEngine implements EngineClient {
     void work.finally(() => { if (this.folderDrain === work) this.folderDrain = undefined; if (!this.closed) this.scheduleAutomaticMedia(); if (this.folderDrainRequested) { this.folderDrainRequested = false; this.scheduleFolderCleanup(); } }).catch(() => {});
   }
   private emit() { this.revision++; const snapshot = this.snapshot(); for (const listener of this.listeners) { try { listener(structuredClone(snapshot)); } catch { /* subscriber is isolated */ } } }
-  private snapshot(): EngineSnapshot { const providers = this.mediaProviders(); return { mediaSupported: true, libraryVersionSupported: true, mediaProviders: { metadata: !!providers.tmdbToken, subtitles: !!providers.openSubtitlesKey }, fileMovesSupported: true, settings: { ...this.store.settings }, hasToken: !!this.store.token, secureStorageAvailable: this.options.credentials.available(), rules: structuredClone(this.store.rules), jobs: this.queue.jobs.map(job => { const copy = structuredClone(job); delete copy.cleanupPending; const source = this.state.descriptions[job.id]; copy.mediaEligible = !!source && !source.zip && !source.versionCandidate && !copy.libraryVersion && isMediaVideo(source.file.name); if (source?.versionReplacement?.phase === "installed" && source.versionReplacement.installed) copy.destination = source.versionReplacement.installed.path; if (source?.versionReplacement?.phase === "restored") copy.destination = source.versionReplacement.original.path; const cloud = source?.versionCleanupKey && this.state.versionCleanups?.[source.versionCleanupKey]; if (cloud && copy.libraryVersion) copy.libraryVersion.cleanup = this.versionCleanupDisplay(cloud); const record = this.state.recovery?.[job.id]; if (!this.closed && job.status === "completed" && record?.intent === "run" && record.cleanup?.step === "folder" && ["not-started", "in-flight"].includes(record.cleanup.phase) && [...this.folderCandidates.values()].some(candidate => candidate.jobId === job.id)) copy.cleanupPending = true; return copy; }), scanStatus: this.scanStatus, stagingNotice: this.state.stagingNotice, engine: { id: this.state.id, label: this.options.label ?? "Local", protocolVersion: 2, epoch: this.epoch, revision: this.revision }, connection: { ...this.connection }, paused: this.state.paused, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, nextRuleRuns: Object.fromEntries(Object.entries(this.nextRuns).map(([key, value]) => [key, new Date(value).toISOString()])), roots: this.roots.map(({ id, label }) => ({ id, label })) }; }
+  private listKey(): string | undefined {
+    return this.store.token ? createHash("sha256").update(this.state.id).update("\0").update(this.store.token).digest("hex") : undefined;
+  }
+  private dismissibleDownload(job: DownloadJob): boolean {
+    const source = this.state.descriptions[job.id], recovery = this.state.recovery?.[job.id];
+    if (job.status === "skipped" && job.libraryVersion) {
+      const decision = job.libraryVersion;
+      const receipt = source?.versionCleanupKey && this.state.versionCleanups?.[source.versionCleanupKey];
+      return ["already-downloaded", "kept-existing"].includes(decision.state) &&
+        !decision.canDownload && !decision.canReplace && !decision.canRestore &&
+        (!source?.versionCleanupKey || (!!receipt && ["removed", "canceled"].includes(receipt.state)) || (!receipt && source.versionRetainCloud === true)) &&
+        (!decision.cleanup || ["removed", "kept"].includes(decision.cleanup.state)) &&
+        !source?.versionReplacement && !source?.versionCandidate && !recovery?.mediaMove && !recovery?.closeUncertainProcess &&
+        !job.error && !job.stagingWarning && !job.cleanupWarning && !this.versionTasks.has(job.id);
+    }
+    const delivery = recovery?.delivery;
+    const stagingNeedsAttention = !!delivery && ((!!delivery.owned && delivery.stageAnchorRelease !== "released") ||
+      (!!recovery?.owned && delivery.destinationAnchorRelease !== "released") ||
+      !!delivery.retiredDestinations?.some(item => item.release !== "released"));
+    return job.status === "completed" && job.verification === "verified" && !job.libraryVersion && !job.error && !job.stagingWarning && !job.cleanupWarning &&
+      !this.mediaFlights.has(job.id) && !this.versionTasks.has(job.id) && !["pending", "needs-review"].includes(job.media?.status ?? "") && !source?.versionReplacement && !source?.versionCleanupKey && !recovery?.mediaMove && !recovery?.closeUncertainProcess && !stagingNeedsAttention &&
+      (!recovery?.cleanup || recovery.cleanup.phase === "succeeded") &&
+      !["not-started", "failed", "unknown"].includes(job.cleanupStatus ?? "") &&
+      ![...this.folderCandidates.values()].some(candidate => candidate.jobId === job.id);
+  }
+  private dismissed(): { downloads: string[]; transfers: string[] } | undefined {
+    const key = this.listKey(); return key ? this.state.dismissedLists?.[key] : undefined;
+  }
+  private async clearList(kind: "downloads" | "transfers"): Promise<void> {
+    const key = this.listKey(); if (!key) throw new Error("Connect your put.io account first.");
+    const ids = kind === "downloads" ? this.queue.jobs.filter(job => this.dismissibleDownload(job)).map(job => job.id)
+      : (await this.api.listTransfers()).filter(transfer => transfer.status.toUpperCase() === "COMPLETED").map(transfer => transfer.id);
+    if (key !== this.listKey()) throw new Error("The connected account changed.");
+    const all = this.state.dismissedLists ??= {}; const previous = all[key];
+    const next = { downloads: [...(previous?.downloads ?? [])], transfers: [...(previous?.transfers ?? [])] };
+    next[kind] = [...new Set([...next[kind], ...ids])]; all[key] = next;
+    try { await this.persist(); } catch (error) { if (previous) all[key] = previous; else delete all[key]; throw error; }
+    this.emit();
+  }
+  private snapshot(): EngineSnapshot { const providers = this.mediaProviders(); const dismissedIds = new Set(this.dismissed()?.downloads); return { clearListsSupported: true, mediaSupported: true, libraryVersionSupported: true, libraryCheck: this.libraryCheck, mediaProviders: { metadata: !!providers.tmdbToken, subtitles: !!providers.openSubtitlesKey }, fileMovesSupported: true, settings: { ...this.store.settings }, hasToken: !!this.store.token, secureStorageAvailable: this.options.credentials.available(), rules: structuredClone(this.store.rules), jobs: this.queue.jobs.map(job => { const copy = structuredClone(job); delete copy.cleanupPending; const source = this.state.descriptions[job.id]; copy.mediaEligible = !!source && !source.zip && !source.versionCandidate && !copy.libraryVersion && isMediaVideo(source.file.name); if (source?.versionReplacement?.phase === "installed" && source.versionReplacement.installed) copy.destination = source.versionReplacement.installed.path; if (source?.versionReplacement?.phase === "restored") copy.destination = source.versionReplacement.original.path; const cloud = source?.versionCleanupKey && this.state.versionCleanups?.[source.versionCleanupKey]; if (cloud && copy.libraryVersion) copy.libraryVersion.cleanup = this.versionCleanupDisplay(cloud); const record = this.state.recovery?.[job.id]; if (!this.closed && job.status === "completed" && record?.intent === "run" && record.cleanup?.step === "folder" && ["not-started", "in-flight"].includes(record.cleanup.phase) && [...this.folderCandidates.values()].some(candidate => candidate.jobId === job.id)) copy.cleanupPending = true; return copy; }).filter(job => !dismissedIds.has(job.id) || !this.dismissibleDownload(job)), scanStatus: this.scanStatus, stagingNotice: this.state.stagingNotice, engine: { id: this.state.id, label: this.options.label ?? "Local", protocolVersion: 2, epoch: this.epoch, revision: this.revision }, connection: { ...this.connection }, paused: this.state.paused, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, nextRuleRuns: Object.fromEntries(Object.entries(this.nextRuns).map(([key, value]) => [key, new Date(value).toISOString()])), roots: this.roots.map(({ id, label }) => ({ id, label })) }; }
   async getSnapshot() { return this.snapshot(); }
   subscribe(listener: (snapshot: EngineSnapshot) => void, _onError?: (error: Error) => void) { this.listeners.add(listener); listener(this.snapshot()); return () => { this.listeners.delete(listener); }; }
   private now() { return (this.options.now ?? (() => new Date()))().getTime(); }
@@ -1240,7 +1323,15 @@ export class ApplicationEngine implements EngineClient {
       case "renameFile": return this.api.renameFile(id(a), name(b));
       case "createFolder": return this.api.createFolder(id(a), name(b));
       case "deleteFile": return this.api.deleteFile(id(a));
-      case "listTransfers": return this.api.listTransfers();
+      case "listTransfers": {
+        const key = this.listKey(); const transfers = await this.api.listTransfers();
+        if (key !== this.listKey()) throw new Error("The connected account changed.");
+        const dismissed = this.dismissed()?.transfers ?? [];
+        return transfers.filter(transfer => transfer.status.toUpperCase() !== "COMPLETED" || !dismissed.includes(transfer.id));
+      }
+      case "clearDownloads": case "clearTransfers":
+        if (args.length) throw new Error("Invalid command arguments.");
+        return this.clearList(command === "clearDownloads" ? "downloads" : "transfers");
       case "cancelTransfer": return this.api.cancelTransfer(id(a));
       case "addTransfer": if (typeof a !== "string" || a.length > 8192 || !/^magnet:\?/i.test(a)) throw new Error("Enter a magnet link."); return this.api.addTransfer(a, id(b));
       case "downloadFile": case "downloadZip": case "retryDownload": {
@@ -1304,8 +1395,8 @@ export class ApplicationEngine implements EngineClient {
           this.ensureOpen();
           if (command === "downloadFile" && file.isFolder) throw new Error("Use ZIP download for folders.");
           if (command === "downloadZip") file.name += ".zip";
-          const dir = await this.validateDirectory(this.store.settings.downloadDirectory);
           const options = this.validateOptions(b);
+          const dir = this.store.settings.downloadDirectory;
           d = { file, dir, root: dir, zip: command === "downloadZip", cleanup: options.deleteAfterDownload ?? this.store.settings.deleteAfterDownload, deleteSourceFolders: options.deleteSourceFolders ?? this.store.settings.deleteSourceFolders, folderCleanupKeep: options.deleteSourceFolders === false, folderCleanup: { ancestry: file.parentId && file.parentId !== "0" ? [file.parentId] : [], extensions: [], minSizeBytes: 0 }, speedLimitBytesPerSecond: options.speedLimitBytesPerSecond ?? this.store.settings.speedLimitBytesPerSecond, versionProtection: options.versionProtection, versionRetainCloud: options.deleteAfterDownload === false, versionCleanupManual: options.deleteAfterDownload === true ? "explicit" : "inherited" };
         }
         const jobId = await this.enqueue(d, requestId ? { requestId, fingerprint } : undefined, true);
@@ -1457,13 +1548,14 @@ export class ApplicationEngine implements EngineClient {
       try {
         const plan = planMedia(root, description.file.name, identity);
         if (index === matches.recommended) recommended = candidates.length;
-        candidates.push({ identity, path: plan.destination });
+        candidates.push({ identity, path: plan.destination, relativePath: path.relative(root, plan.destination) });
       } catch { /* An unsupported provider title must not block a manual filename. */ }
     }
     const message = !provider.tmdbToken ? "Configure a metadata provider to search for a match."
       : lookupFailed ? "Metadata lookup failed. Check the provider settings or choose a filename."
       : recommended === undefined ? "Check the match or choose a filename." : undefined;
-    const preview: MediaPreview = { token: randomUUID(), originalName: description.file.name, currentPath: job.destination, candidates, recommended, message };
+    const preview: MediaPreview = { token: randomUUID(), originalName: description.file.name, currentPath: job.destination,
+      destinationRoot: root, currentRelativePath: path.relative(root, job.destination), candidates, recommended, message };
     for (const [token, active] of this.mediaPreviews) if (active.jobId === job.id) this.mediaPreviews.delete(token);
     if (this.mediaPreviews.size >= 64) this.mediaPreviews.delete(this.mediaPreviews.keys().next().value!);
     this.mediaPreviews.set(preview.token, { jobId: job.id, proof, preview });
@@ -1491,6 +1583,14 @@ export class ApplicationEngine implements EngineClient {
       if (typeof edit.filename !== "string" || path.extname(edit.filename).toLowerCase() !== path.extname(job.destination).toLowerCase()) throw new Error("Invalid media filename.");
       destination = path.join(path.dirname(job.destination), safeName(edit.filename));
     } else throw new Error("Invalid media edit.");
+    if ((edit.mode === "match" || edit.mode === "rename") && edit.relativePath !== undefined) {
+      const value = edit.relativePath;
+      if (typeof value !== "string" || !value || path.isAbsolute(value) || /^[A-Za-z]:/.test(value)) throw new Error("Invalid media destination.");
+      const parts = value.split(/[\\/]/);
+      try { for (const part of parts) safeName(part); } catch { throw new Error("Invalid media destination."); }
+      if (path.extname(parts.at(-1)!).toLowerCase() !== path.extname(job.destination).toLowerCase()) throw new Error("Invalid media destination.");
+      destination = path.join(root, ...parts);
+    }
     if (!samePath(destination, job.destination)) {
       if (record.delivery && (record.delivery.stageAnchorRelease !== "released" || record.delivery.destinationAnchorRelease !== "released" || record.delivery.retiredDestinations?.some(item => item.release !== "released"))) throw new Error("Media job recovery is still active.");
       await ensureSafeDirectory(root, path.dirname(destination));
@@ -1500,7 +1600,7 @@ export class ApplicationEngine implements EngineClient {
       for (const entry of entries) {
         if (!entry.startsWith(`${oldBase}.`)) continue;
         const suffix = entry.slice(oldBase.length);
-        if (!/^\.(?:(?:[a-z]{2,3}(?:-[a-z0-9]{2,8})?)(?:\.(?:forced|sdh|cc|alternate [2-9]))*(?:\.os-\d+)?\.)?(?:srt|ass|ssa|vtt|sub|idx)$/i.test(suffix)) continue;
+        if (!/^\.(?:nfo|(?:(?:[a-z]{2,3}(?:-[a-z0-9]{2,8})?)(?:\.(?:forced|sdh|cc|alternate [2-9]))*(?:\.os-\d+)?\.)?(?:srt|ass|ssa|vtt|sub|idx))$/i.test(suffix)) continue;
         const from = path.join(path.dirname(job.destination), entry), to = path.join(path.dirname(destination), safeName(newBase + suffix));
         companions.push({ from, to, ...await companionProof(root, from) });
       }
@@ -1510,15 +1610,16 @@ export class ApplicationEngine implements EngineClient {
     }
     this.mediaPreviews.delete(token);
     const previousSubtitles = previousMedia?.identity && identity && JSON.stringify(previousMedia.identity) === JSON.stringify(identity) ? previousMedia.subtitles : undefined;
-    job.media = { status: "ready", ...(identity ? { identity } : {}), ...(previousSubtitles ? { subtitles: previousSubtitles } : {}) };
+    let result: MediaResult = { status: "ready", ...(identity ? { identity } : {}), ...(previousSubtitles ? { subtitles: previousSubtitles } : {}) };
     if (identity) try {
       const plan = planMedia(root, description.file.name, identity);
-      const items = samePath(plan.destination, destination) ? plan.nfo : edit.mode === "rename"
+      const items = samePath(plan.destination, destination) ? plan.nfo : edit.mode === "rename" || edit.mode === "match"
         ? [{ path: path.join(path.dirname(destination), `${path.parse(destination).name}.nfo`), contents: plan.nfo.at(-1)!.contents }]
         : [];
       await writeMediaNfo(root, items, async () => { await verifyMediaFile(root, destination, record); });
-    } catch { job.media = { status: "needs-review", identity, message: "Metadata could not be saved without replacing an existing file." }; }
-    if (identity && languages.length) job.media.subtitles = { ...previousSubtitles, ...await this.collectMedia(job, description, identity, languages, root) };
+    } catch { result = { status: "needs-review", identity, message: "Metadata could not be saved without replacing an existing file." }; }
+    if (identity && languages.length) result.subtitles = { ...previousSubtitles, ...await this.collectMedia(job, description, identity, languages, root) };
+    job.media = result;
     await this.persist(); this.emit(); return structuredClone(job.media);
   }
   private async resumeMediaMoves() {
@@ -1539,7 +1640,7 @@ export class ApplicationEngine implements EngineClient {
     const seen = new Set<string>();
     for (const item of move.companions ?? []) {
       const filename = path.basename(item.from), suffix = filename.slice(sourceBase.length);
-      if (!filename.startsWith(`${sourceBase}.`) || !/^\.(?:(?:[a-z]{2,3}(?:-[a-z0-9]{2,8})?)(?:\.(?:forced|sdh|cc|alternate [2-9]))*(?:\.os-\d+)?\.)?(?:srt|ass|ssa|vtt|sub|idx)$/i.test(suffix) || !samePath(path.dirname(item.from), path.dirname(move.from)) || !samePath(item.to, path.join(path.dirname(move.to), targetBase + suffix)) || seen.has(pathIdentity(item.to))) throw new Error("Invalid media sidecar recovery.");
+      if (!filename.startsWith(`${sourceBase}.`) || !/^\.(?:nfo|(?:(?:[a-z]{2,3}(?:-[a-z0-9]{2,8})?)(?:\.(?:forced|sdh|cc|alternate [2-9]))*(?:\.os-\d+)?\.)?(?:srt|ass|ssa|vtt|sub|idx))$/i.test(suffix) || !samePath(path.dirname(item.from), path.dirname(move.from)) || !samePath(item.to, path.join(path.dirname(move.to), targetBase + suffix)) || seen.has(pathIdentity(item.to))) throw new Error("Invalid media sidecar recovery.");
       seen.add(pathIdentity(item.to));
     }
     if (!samePath(job.destination, move.from) && !samePath(job.destination, move.to)) throw new Error("Media recovery path changed.");

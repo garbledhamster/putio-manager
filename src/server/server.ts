@@ -20,9 +20,10 @@ function engineFailure(error: unknown): [number, string, string] {
   const message = error instanceof Error ? error.message : "";
   if (["Media preview is stale; preview again.", "Media file changed; preview again."].includes(message)) return [409, "media_stale", "Open Edit media again to refresh the preview."];
   if (["Media job is not available for editing.", "Media edit is paused.", "Media sidecars need review before renaming."].includes(message)) return [409, "media_unavailable", "This download cannot be edited in its current state."];
-  if (["Invalid media edit.", "Invalid media match.", "Invalid media filename.", "Invalid subtitle languages.", "Choose a media match before searching for subtitles."].includes(message)) return [400, "media_input", "Check the media selection and filename."];
+  if (["Invalid media edit.", "Invalid media match.", "Invalid media filename.", "Invalid media destination.", "Invalid subtitle languages.", "Choose a media match before searching for subtitles."].includes(message)) return [400, "media_input", "Check the media selection and filename."];
   if (message === "put.io could not move the item to this folder.") return [409, "move_rejected", message];
   if (message === "Choose a valid destination for this item.") return [400, "invalid_command", message];
+  if (message === "The selected library folder is unavailable.") return [409, "library_unavailable", message];
   if (["Engine is paused.", "A connection is already in progress.", "Request ID conflicts with an earlier command.", "Job cannot be retried.", "Request receipt limit reached."].includes(message)) return [409, "conflict", message];
   if (["Enter a put.io token in Settings.", "Could not validate the account.", "Could not connect the account."].includes(message)) return [403, "account_auth", "The server account needs authorization or validation."];
   if (["Could not connect to put.io.", "put.io returned an invalid response.", "put.io rejected the request.", "Scan failed. Check connection and rules."].includes(message)) return [502, "provider_unavailable", "The server could not complete the put.io request. Check account and connectivity."];

@@ -52,14 +52,16 @@ export interface MediaPreview {
   token: string;
   originalName: string;
   currentPath: string;
-  candidates: { identity: MediaIdentity; path: string }[];
+  destinationRoot?: string;
+  currentRelativePath?: string;
+  candidates: { identity: MediaIdentity; path: string; relativePath?: string }[];
   recommended?: number;
   message?: string;
 }
 
 export type MediaEdit =
-  | { mode: "match"; candidate: number; languages: string[] }
-  | { mode: "rename"; filename: string; languages: string[] }
+  | { mode: "match"; candidate: number; relativePath?: string; languages: string[] }
+  | { mode: "rename"; filename: string; relativePath?: string; languages: string[] }
   | { mode: "keep"; candidate?: number; languages: string[] };
 
 export function isMediaLanguage(value: unknown): value is string {

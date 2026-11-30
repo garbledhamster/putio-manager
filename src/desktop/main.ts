@@ -308,7 +308,7 @@ function bindHandlers() {
     }
     await engine.execute("cancelAccountLink"); throw new Error("Account connection expired.");
   });
-  for (const name of ["listFiles", "moveFile", "renameFile", "createFolder", "deleteFile", "downloadFile", "downloadZip", "cancelDownloads", "listTransfers", "addTransfer", "cancelTransfer", "addRule", "updateRule", "prepareRuleDirectory", "removeRule", "checkRules", "pause", "resume", "retryDownload", "reviewLibraryVersion"] as EngineCommand[]) bind(name, (...args) => command(name, args.filter((arg, index) => arg !== undefined || index < args.length - 1)));
+  for (const name of ["listFiles", "moveFile", "renameFile", "createFolder", "deleteFile", "downloadFile", "downloadZip", "cancelDownloads", "clearDownloads", "clearTransfers", "listTransfers", "addTransfer", "cancelTransfer", "addRule", "updateRule", "prepareRuleDirectory", "removeRule", "checkRules", "pause", "resume", "retryDownload", "reviewLibraryVersion"] as EngineCommand[]) bind(name, (...args) => command(name, args.filter((arg, index) => arg !== undefined || index < args.length - 1)));
   for (const name of ["previewMedia", "applyMedia", "retryMediaSubtitles"] as const) bind(name, async (...args) => {
     const context = captureTarget();
     if (!(await context.engine.getSnapshot()).mediaSupported) throw new Error("Update the remote engine to edit media.");

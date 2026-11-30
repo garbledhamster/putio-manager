@@ -27,6 +27,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 .tool.destructive { color: var(--danger); margin-left: 5px; }
 .ui-icon { display: inline-block; width: 17px; height: 17px; flex: none; }
 main { flex: 1; min-height: 0; overflow: auto; padding: 16px 18px 24px; }
+#library-check:not(:empty) { margin-bottom: 12px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 4px; background: var(--surface); overflow-wrap: anywhere; }
+#library-check[data-running="true"] { border-inline-start: 3px solid var(--accent); }
 h1 { font-size: 20px; margin: 0 0 12px; font-weight: 700; }
 h2 { font-size: 18px; margin: 0 0 16px; }
 p { margin: 0 0 12px; }

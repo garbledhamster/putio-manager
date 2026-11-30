@@ -1,4 +1,4 @@
-import type { LibraryVersionDecision } from "./library-version";
+import type { LibraryCheck, LibraryVersionDecision } from "./library-version";
 import type { DesktopUpdateStatus } from "./desktop/update-types";
 import type { MediaEdit, MediaPreview, MediaProviderInput, MediaProviderName, MediaProviderReadiness, MediaResult, MediaRule } from "./media";
 export interface RemoteFile {
@@ -86,9 +86,11 @@ export interface DownloadJob {
   error?: string;
 }
 export interface Snapshot {
+  clearListsSupported?: boolean;
   fileMovesSupported?: boolean;
   mediaSupported?: boolean;
   libraryVersionSupported?: boolean;
+  libraryCheck?: LibraryCheck;
   mediaProviders?: MediaProviderReadiness;
   mediaCredentialsEditable?: boolean;
   settings: Settings;
@@ -134,6 +136,8 @@ export interface PutioBridge {
   downloadFile(fileId: string, options?: DownloadOptions): Promise<void>;
   downloadZip(fileId: string, options?: DownloadOptions): Promise<void>;
   cancelDownloads(ids?: string[]): Promise<void>;
+  clearDownloads(): Promise<void>;
+  clearTransfers(): Promise<void>;
   listTransfers(): Promise<RemoteTransfer[]>;
   addTransfer(url: string, parentId: string): Promise<void>;
   cancelTransfer(id: string): Promise<void>;

@@ -41,7 +41,7 @@ test('guards unsupported items, response failures and bounds results', async () 
 });
 test('plans escaped movie NFO and preserves extension without rewriting media', () => {
   const plan = planMedia('/library', 'release.MKV', {kind:'movie', title:'North & <Harbor>', year:2024, tmdbId:42, imdbId:'tt1234'});
-  assert.equal(plan.destination, path.join('/library','North & Harbor (2024) [tmdbid-42]','North & Harbor (2024) [tmdbid-42].MKV'));
+  assert.equal(plan.destination, path.join('/library','North & Harbor (2024) [tmdbid-42].MKV'));
   assert.match(plan.nfo[0].contents, /North &amp; &lt;Harbor&gt;/);
   assert.match(plan.nfo[0].contents, /<tmdbid>42<\/tmdbid>/);
   assert.match(plan.nfo[0].contents, /<imdbid>tt1234<\/imdbid>/);
@@ -49,7 +49,7 @@ test('plans escaped movie NFO and preserves extension without rewriting media', 
 test('plans shared show metadata and per-episode NFO in canonical season', () => {
   const identity = {kind:'episode', title:'Harbor', year:2020, tmdbId:8, season:1, episode:2, episodeTitle:'The Pier'};
   const plan = planMedia('/library', 'release.mp4', identity);
-  assert.equal(plan.destination, path.join('/library','Harbor (2020) [tmdbid-8]','Season 01','Harbor S01E02 - The Pier.mp4'));
+  assert.equal(plan.destination, path.join('/library','Harbor (2020) [tmdbid-8]','Season 01','Harbor - S01E02.mp4'));
   assert.equal(plan.nfo[0].path, path.join('/library','Harbor (2020) [tmdbid-8]','tvshow.nfo'));
   assert.match(plan.nfo[1].contents, /<season>1<\/season>\s+<episode>2<\/episode>/);
   const other = planMedia('/library','other.mp4',{...identity,episode:3});

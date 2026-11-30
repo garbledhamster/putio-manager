@@ -34,7 +34,7 @@ export type UserErrorCode =
   | "server-settings" | "action-unavailable" | "paused" | "interrupted" | "scan-failed"
   | "magnet-invalid" | "zip-required" | "folder-changed" | "startup-setting" | "folder-open"
   | "speed-value" | "minimum-size" | "schedule-time" | "rule-folder-choice" | "magnet-destination" | "move-refresh"
-  | "library-review" | "library-busy" | "library-cloud-hold" | "library-update"
+  | "library-review" | "library-busy" | "library-cloud-hold" | "library-update" | "library-unavailable"
   | "temporary-folder-changed" | "media-stale" | "media-unavailable" | "media-input" | "media-update" | "media-provider" | "media-recovery";
 
 // Read only known scalar fields. Never stringify an unknown object or inspect its contents.
@@ -58,6 +58,7 @@ export function classifyUserError(error: unknown, context: UserMessageContext = 
   const c = { ...context.job, ...context };
   if (/^update the remote engine to manage library versions/.test(t)) return "library-update";
   if (/^a library version check is in progress/.test(t)) return "library-busy";
+  if (/^the selected library folder is unavailable\.?$/.test(t)) return "library-unavailable";
   if (/^(?:put\.io removal|no put\.io removal|the connected account changed|the cloud file changed)/.test(t)) return "library-cloud-hold";
   if (/^insufficient replacement storage/.test(t)) return "storage-limit";
   if (/^(?:unsafe library|library (?:file|original)|invalid (?:replacement|subtitle intent)|replacement |(?:moved|held|restored|installed|recovered) (?:file|subtitle|replacement|library)|ambiguous (?:media companion|subtitle)|unpaired subtitle|subtitle (?:is too large|backup|changed|move|intent)|unexpected subtitle|subtitles changed|protected version storage|saved version candidate|the (?:verified candidate|candidate was|candidate could|retained file|saved replacement|installed video)|a file changed during version comparison|review the library version|this library version action)/.test(t)) return "library-review";
@@ -149,6 +150,7 @@ export function presentUserError(error: unknown, context: UserMessageContext = {
     "library-busy": ["The engine is checking library versions.", "A comparison or cleanup check is still running.", "Wait for the status in Downloads to update."],
     "library-cloud-hold": ["Check the put.io removal status.", "The source or its account may have changed, or the removal may already be underway.", "Open Downloads and verify the exact item on put.io before taking another action."],
     "library-update": ["Library version protection needs a newer server.", "The connected server does not support version protection.", "Update the Remote server."],
+    "library-unavailable": ["The selected library folder is unavailable.", `The download engine on ${host} could not open the selected folder.`, "Reconnect the library storage or choose an available folder in Settings."],
     "media-stale": ["The media preview expired.", "The selected engine or the saved file changed.", "Open Edit media again."],
     "media-unavailable": ["This download cannot be edited yet.", "Edit media needs a verified file and an available engine.", "Check the download status and resume the engine if paused."],
     "media-input": ["Check the media settings.", "The selection, filename, or provider credential was rejected.", "Correct the setting and try again."],

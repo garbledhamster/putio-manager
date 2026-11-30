@@ -167,11 +167,11 @@ export function planMedia(base: string, originalName: string, identity: MediaIde
   const directory = path.join(base, series);
   const common = tag("title", identity.title) + (identity.year ? tag("year", identity.year) : "") + ids(identity);
   if (identity.kind === "movie") {
-    return { destination: path.join(directory, `${series}${ext}`), nfo: [{ path: path.join(directory, `${series}.nfo`), contents: nfo("movie", common) }] };
+    return { destination: path.join(base, `${series}${ext}`), nfo: [{ path: path.join(base, `${series}.nfo`), contents: nfo("movie", common) }] };
   }
   if (identity.kind !== "episode" || !Number.isInteger(identity.season) || identity.season! < 0 || identity.season! > 999 || !Number.isInteger(identity.episode) || identity.episode! < 1 || identity.episode! > 999 || (identity.episodeTitle !== undefined && !validTitle(identity.episodeTitle))) throw new Error("Invalid episode identity");
   const season = String(identity.season).padStart(2, "0"), episode = String(identity.episode).padStart(2, "0");
-  const episodeName = component(`${title} S${season}E${episode}${identity.episodeTitle ? ` - ${component(identity.episodeTitle)}` : ""}`);
+  const episodeName = component(`${title} - S${season}E${episode}`);
   const episodeDirectory = path.join(directory, `Season ${season}`);
   const episodeFields = tag("title", identity.episodeTitle || `${identity.title} S${season}E${episode}`) + tag("showtitle", identity.title) + tag("season", identity.season!) + tag("episode", identity.episode!) +
     (positiveId(identity.episodeTmdbId) ? tag("tmdbid", identity.episodeTmdbId) : "");
