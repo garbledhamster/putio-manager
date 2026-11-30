@@ -120,3 +120,17 @@ test('remote snapshots reject malformed clear-list capability', () => {
  assert.equal(isSnapshot({...snapshot(),clearListsSupported:'yes'}),false);
  assert.equal(isSnapshot({...snapshot(),clearListsSupported:true}),true);
 });
+test('old Remote servers never receive unsupported clear-list commands', async t => {
+ const http=require('node:http'); let posts=0;
+ const server=http.createServer((req,res)=>{ if(req.method==='POST') posts++; res.writeHead(200,{'content-type':'application/json'}); res.end(JSON.stringify({ok:true,value:snapshot()})); });
+ await new Promise(r=>server.listen(0,'127.0.0.1',r)); t.after(()=>new Promise(r=>server.close(r)));
+ const client=new RemoteEngine({url:`http://127.0.0.1:${server.address().port}`,token}); t.after(()=>client.close());
+ for (const command of ['clearDownloads','clearTransfers']) await assert.rejects(client.execute(command),/Update the remote engine to clear lists/);
+ assert.equal(posts,0);
+});
+test('Remote classifies a missing account before clearing a list', async t => {
+ const e=engine(); e.getSnapshot=async()=>({...snapshot(),clearListsSupported:true}); e.execute=async()=>{throw Error('Connect your put.io account first.')};
+ const server=await startRemoteServer(e,{host:'127.0.0.1',port:0,clientToken:token}); t.after(()=>server.close());
+ const client=new RemoteEngine({url:`http://127.0.0.1:${server.address.port}`,token}); t.after(()=>client.close());
+ await assert.rejects(client.execute('clearDownloads'),/account needs authorization/);
+});

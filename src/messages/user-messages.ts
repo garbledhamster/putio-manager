@@ -35,7 +35,7 @@ export type UserErrorCode =
   | "magnet-invalid" | "zip-required" | "folder-changed" | "startup-setting" | "folder-open"
   | "speed-value" | "minimum-size" | "schedule-time" | "rule-folder-choice" | "magnet-destination" | "move-refresh"
   | "library-review" | "library-busy" | "library-cloud-hold" | "library-update" | "library-unavailable"
-  | "temporary-folder-changed" | "media-stale" | "media-unavailable" | "media-input" | "media-update" | "media-provider" | "media-recovery";
+  | "temporary-folder-changed" | "media-stale" | "media-unavailable" | "media-input" | "media-update" | "media-provider" | "media-recovery" | "list-update";
 
 // Read only known scalar fields. Never stringify an unknown object or inspect its contents.
 function diagnostic(error: unknown): { text: string; code: string; kind: string } {
@@ -56,6 +56,7 @@ function diagnostic(error: unknown): { text: string; code: string; kind: string 
 export function classifyUserError(error: unknown, context: UserMessageContext = {}): UserErrorCode {
   const { text: t, code, kind } = diagnostic(error);
   const c = { ...context.job, ...context };
+  if (/^update the remote engine to clear lists/.test(t)) return "list-update";
   if (/^update the remote engine to manage library versions/.test(t)) return "library-update";
   if (/^a library version check is in progress/.test(t)) return "library-busy";
   if (/^the selected library folder is unavailable\.?$/.test(t)) return "library-unavailable";
@@ -107,7 +108,7 @@ export function classifyUserError(error: unknown, context: UserMessageContext = 
   if (/state directory is already owned/.test(t)) return "already-running";
   if (/remote authorization|invalid client credential|invalid credential key|invalid protected credential/.test(t)) return "server-authorization";
   if (/secure storage|unlock.*credential|credential file must/.test(t)) return "credential-storage";
-  if (kind === "authorization" || /token.*(invalid|rejected)|invalid token|enter a put.io token|account needs authorization|use connect with put.io/.test(t)) return "putio-authorization";
+  if (kind === "authorization" || /token.*(invalid|rejected)|invalid token|enter a put.io token|connect your put\.io account first|account needs authorization|use connect with put.io/.test(t)) return "putio-authorization";
   if (/version is incompatible|protocol version/.test(t)) return "server-version";
   if (/invalid remote (response|snapshot|event)|event stream exceeded/.test(t)) return "server-response";
   if (/remote.*(connect|stream|reconnecting)|connect to remote|selected engine is unavailable/.test(t)) return "server-network";
@@ -149,6 +150,7 @@ export function presentUserError(error: unknown, context: UserMessageContext = {
     "library-review": ["The library version needs review.", "The app could not confirm or finish a safe change to the video or its companions.", "Open Downloads and review the version decision."],
     "library-busy": ["The engine is checking library versions.", "A comparison or cleanup check is still running.", "Wait for the status in Downloads to update."],
     "library-cloud-hold": ["Check the put.io removal status.", "The source or its account may have changed, or the removal may already be underway.", "Open Downloads and verify the exact item on put.io before taking another action."],
+    "list-update": ["Clearing lists needs a newer server.", "The connected server does not support clearing lists.", "Update the Remote server."],
     "library-update": ["Library version protection needs a newer server.", "The connected server does not support version protection.", "Update the Remote server."],
     "library-unavailable": ["The selected library folder is unavailable.", `The download engine on ${host} could not open the selected folder.`, "Reconnect the library storage or choose an available folder in Settings."],
     "media-stale": ["The media preview expired.", "The selected engine or the saved file changed.", "Open Edit media again."],

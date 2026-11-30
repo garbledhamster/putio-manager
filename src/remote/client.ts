@@ -50,6 +50,7 @@ export class RemoteEngine implements EngineClient {
     const media = command === "previewMedia" || command === "applyMedia" || command === "retryMediaSubtitles";
     const versionAction = command === "reviewLibraryVersion";
     const protectedDownload = command === "downloadFile" && (args[1] as { versionProtection?: boolean } | undefined)?.versionProtection === true;
+    if ((command === "clearDownloads" || command === "clearTransfers") && !snapshot.clearListsSupported) throw new Error("Update the remote engine to clear lists.");
     if ((versionAction || protectedDownload) && !snapshot.libraryVersionSupported) throw new Error("Update the remote engine to manage library versions.");
     if ((media || command === "saveMediaProviders") && !snapshot.mediaSupported) throw new Error("Update the remote engine to edit media.");
     return this.request("/v2/commands", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ command, args, requestId }), ...(command === "saveMediaProviders" ? { redirect: "error" as const } : {}) }, media || versionAction || protectedDownload || command === "checkRules" ? 90000 : 15000);

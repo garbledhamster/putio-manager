@@ -225,7 +225,8 @@ for (const staged of [false,true]) test(`authenticated remote automatic media su
 
 test('pause aborts automatic subtitle work and resume continues the saved rule', async t => {
   const {createEngine}=require('../dist/engine/engine'); const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'media-pause-'))), target=path.join(root,'target'); await fs.mkdir(target);
-  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  let engine;
+  t.after(async()=>{ await engine?.close(); await fs.rm(root,{recursive:true,force:true,maxRetries:4,retryDelay:30}); });
   const credentials={available:()=>false,encrypt:()=>{throw Error()},decrypt:()=>{throw Error()}};
   const file={id:1,parent_id:0,name:'Harbor.Signal.2024.1080p.mkv',size:4,file_type:'FILE'}; let downloadCalls=0, notify; const started=new Promise(resolve=>notify=resolve);
   const transport=async(input,init={})=>{const u=new URL(input);
@@ -235,8 +236,8 @@ test('pause aborts automatic subtitle work and resume continues the saved rule',
     if(u.hostname==='dl.opensubtitles.com')return new Response('1\n00:00:01,000 --> 00:00:02,000\nFixture\n');
     if(u.pathname==='/account/info')return Response.json({status:'OK'}); if(u.pathname==='/files/list')return Response.json({status:'OK',files:[file]});
     if(u.pathname==='/files/1')return Response.json({status:'OK',file}); if(u.pathname==='/files/1/url')return Response.json({status:'OK',url:'http://fixture.test/bytes'}); if(u.pathname==='/bytes')return new Response('data'); throw Error('unexpected');};
-  const engine=await createEngine({stateDirectory:path.join(root,'state'),credentials,apiBase:'http://fixture.test/',token:'fixture',mediaProviders:{tmdbToken:'fixture',openSubtitlesKey:'fixture'},transport,roots:[{id:'root',label:'Root',path:target}]});
-  t.after(()=>engine.close()); await engine.execute('selectDownloadRoot',['root']); await engine.execute('addRule',[{folderId:'0',folderName:'Root',downloadDirectory:target,extensions:[],minSizeBytes:0,keepFolderStructure:false,media:{enabled:true,languages:['en']}}]);
+  engine=await createEngine({stateDirectory:path.join(root,'state'),credentials,apiBase:'http://fixture.test/',token:'fixture',mediaProviders:{tmdbToken:'fixture',openSubtitlesKey:'fixture'},transport,roots:[{id:'root',label:'Root',path:target}]});
+  await engine.execute('selectDownloadRoot',['root']); await engine.execute('addRule',[{folderId:'0',folderName:'Root',downloadDirectory:target,extensions:[],minSizeBytes:0,keepFolderStructure:false,media:{enabled:true,languages:['en']}}]);
   await engine.execute('checkRules'); await started; await engine.execute('pause'); let job=(await engine.getSnapshot()).jobs[0];
   assert.equal(job.media.status,'pending'); assert.equal(downloadCalls,1); await engine.execute('resume');
   const deadline=Date.now()+5000; do {job=(await engine.getSnapshot()).jobs[0];if(job.media.status==='ready')break;if(Date.now()>deadline)throw Error('timeout '+JSON.stringify(job));await new Promise(resolve=>setTimeout(resolve,10));} while(true);
@@ -245,7 +246,8 @@ test('pause aborts automatic subtitle work and resume continues the saved rule',
 
 test('cancel aborts optional work and does not restart it on resume', async t => {
   const {createEngine}=require('../dist/engine/engine'); const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'media-pause-'))), target=path.join(root,'target'); await fs.mkdir(target);
-  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  let engine;
+  t.after(async()=>{ await engine?.close(); await fs.rm(root,{recursive:true,force:true,maxRetries:4,retryDelay:30}); });
   const credentials={available:()=>false,encrypt:()=>{throw Error()},decrypt:()=>{throw Error()}};
   const file={id:1,parent_id:0,name:'Harbor.Signal.2024.1080p.mkv',size:4,file_type:'FILE'}; let downloadCalls=0, notify; const started=new Promise(resolve=>notify=resolve);
   const transport=async(input,init={})=>{const u=new URL(input);
@@ -255,8 +257,8 @@ test('cancel aborts optional work and does not restart it on resume', async t =>
     if(u.hostname==='dl.opensubtitles.com')return new Response('1\n00:00:01,000 --> 00:00:02,000\nFixture\n');
     if(u.pathname==='/account/info')return Response.json({status:'OK'}); if(u.pathname==='/files/list')return Response.json({status:'OK',files:[file]});
     if(u.pathname==='/files/1')return Response.json({status:'OK',file}); if(u.pathname==='/files/1/url')return Response.json({status:'OK',url:'http://fixture.test/bytes'}); if(u.pathname==='/bytes')return new Response('data'); throw Error('unexpected');};
-  const engine=await createEngine({stateDirectory:path.join(root,'state'),credentials,apiBase:'http://fixture.test/',token:'fixture',mediaProviders:{tmdbToken:'fixture',openSubtitlesKey:'fixture'},transport,roots:[{id:'root',label:'Root',path:target}]});
-  t.after(()=>engine.close()); await engine.execute('selectDownloadRoot',['root']); await engine.execute('addRule',[{folderId:'0',folderName:'Root',downloadDirectory:target,extensions:[],minSizeBytes:0,keepFolderStructure:false,media:{enabled:true,languages:['en']}}]);
+  engine=await createEngine({stateDirectory:path.join(root,'state'),credentials,apiBase:'http://fixture.test/',token:'fixture',mediaProviders:{tmdbToken:'fixture',openSubtitlesKey:'fixture'},transport,roots:[{id:'root',label:'Root',path:target}]});
+  await engine.execute('selectDownloadRoot',['root']); await engine.execute('addRule',[{folderId:'0',folderName:'Root',downloadDirectory:target,extensions:[],minSizeBytes:0,keepFolderStructure:false,media:{enabled:true,languages:['en']}}]);
   await engine.execute('checkRules'); await started; await engine.execute('cancelDownloads'); let job=(await engine.getSnapshot()).jobs[0];
   assert.equal(job.media.status,'needs-review'); assert.equal(downloadCalls,1);
   await engine.execute('pause'); await engine.execute('resume'); await new Promise(resolve=>setTimeout(resolve,100));
@@ -265,7 +267,8 @@ test('cancel aborts optional work and does not restart it on resume', async t =>
 
 test('changed delivered video blocks subtitle publication', async t => {
   const {createEngine}=require('../dist/engine/engine'); const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'media-pause-'))), target=path.join(root,'target'); await fs.mkdir(target);
-  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  let engine;
+  t.after(async()=>{ await engine?.close(); await fs.rm(root,{recursive:true,force:true,maxRetries:4,retryDelay:30}); });
   const credentials={available:()=>false,encrypt:()=>{throw Error()},decrypt:()=>{throw Error()}};
   const file={id:1,parent_id:0,name:'Harbor.Signal.2024.1080p.mkv',size:4,file_type:'FILE'}; let downloadCalls=0, notify, release; const started=new Promise(resolve=>notify=resolve); const gate=new Promise(resolve=>release=resolve);
   const transport=async(input,init={})=>{const u=new URL(input);
@@ -275,8 +278,8 @@ test('changed delivered video blocks subtitle publication', async t => {
     if(u.hostname==='dl.opensubtitles.com')return new Response('1\n00:00:01,000 --> 00:00:02,000\nFixture\n');
     if(u.pathname==='/account/info')return Response.json({status:'OK'}); if(u.pathname==='/files/list')return Response.json({status:'OK',files:[file]});
     if(u.pathname==='/files/1')return Response.json({status:'OK',file}); if(u.pathname==='/files/1/url')return Response.json({status:'OK',url:'http://fixture.test/bytes'}); if(u.pathname==='/bytes')return new Response('data'); throw Error('unexpected');};
-  const engine=await createEngine({stateDirectory:path.join(root,'state'),credentials,apiBase:'http://fixture.test/',token:'fixture',mediaProviders:{tmdbToken:'fixture',openSubtitlesKey:'fixture'},transport,roots:[{id:'root',label:'Root',path:target}]});
-  t.after(()=>engine.close()); await engine.execute('selectDownloadRoot',['root']); await engine.execute('addRule',[{folderId:'0',folderName:'Root',downloadDirectory:target,extensions:[],minSizeBytes:0,keepFolderStructure:false,media:{enabled:true,languages:['en']}}]);
+  engine=await createEngine({stateDirectory:path.join(root,'state'),credentials,apiBase:'http://fixture.test/',token:'fixture',mediaProviders:{tmdbToken:'fixture',openSubtitlesKey:'fixture'},transport,roots:[{id:'root',label:'Root',path:target}]});
+  await engine.execute('selectDownloadRoot',['root']); await engine.execute('addRule',[{folderId:'0',folderName:'Root',downloadDirectory:target,extensions:[],minSizeBytes:0,keepFolderStructure:false,media:{enabled:true,languages:['en']}}]);
   await engine.execute('checkRules'); await started;
   let job=(await engine.getSnapshot()).jobs[0]; await fs.unlink(job.destination); await fs.writeFile(job.destination,'evil'); release();
   const deadline=Date.now()+5000; do {job=(await engine.getSnapshot()).jobs[0];if(job.media.status==='needs-review')break;if(Date.now()>deadline)throw Error('timeout '+JSON.stringify(job));await new Promise(resolve=>setTimeout(resolve,10));} while(true);
