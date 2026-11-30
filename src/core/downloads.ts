@@ -224,7 +224,7 @@ export class DownloadQueue {
     private options: { runtime?: DownloadRuntime; stagingLimits?: () => { maxBytes: number; minimumFreeBytes: number }; stagedCloseAdapter?: import("./staged-delivery").CloseAdapter } = {},
   ) { this.runtime = options.runtime ?? { now: Date.now, random: Math.random, delay: (ms, signal) => delay(ms, undefined, { signal }) }; }
   findRequestedJob(fileId: string, destination: string, kind: "file" | "zip", allowNewAfterCompletion = false): DownloadJob | undefined {
-    return this.jobs.find(job => job.fileId === fileId &&
+    return this.jobs.find(job => job.status !== "skipped" && !(job.status === "canceled" && job.libraryVersion) && job.fileId === fileId &&
       samePath(this.recovery[job.id]?.requestedDestination ?? job.destination, destination) &&
       (this.kinds.get(job.id) ?? "file") === kind &&
       !(allowNewAfterCompletion && ["completed", "unverified", "canceled"].includes(job.status)));

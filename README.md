@@ -462,6 +462,14 @@ Use your existing Jellyfin deployment's supported volume/library controls; adapt
 
 For deployment-specific library details, consult [Jellyfin's library documentation](https://jellyfin.org/docs/general/server/libraries/). If Manager and Jellyfin run on different machines, arrange your own authenticated storage share/mount; setting a desktop-looking path in the app does not transfer the download to another host automatically.
 
+### Protect library versions
+
+Enable **Check for an existing library version** on a video download or **Protect existing library versions** on an automatic rule. Downloads explains whether the engine found the same file, kept a better copy, checked a possible upgrade, or held the decision for review. A confirmed duplicate takes no new video transfer. A verified lower-quality copy may be skipped after a small original-file range read. An unavailable range, an uncertain edition, or a playback trade-off can require review or a protected comparison download.
+
+The comparison runs on the download engine. Install FFprobe and FFmpeg on that host and make them available on the engine's PATH. An operator can set `PUTIO_FFPROBE_PATH` and `PUTIO_FFMPEG_PATH` to trusted executable paths in the desktop launch environment or headless service. If the FFmpeg path is omitted, the engine looks beside an explicitly configured FFprobe and otherwise uses PATH. Missing tools put a decision that needs stream evidence into review. [FFprobe documentation](https://ffmpeg.org/ffprobe.html)
+
+When the engine proves an upgrade, it keeps the original video and recognized subtitles in protected storage outside the watched library. In Downloads, select the row to **Restore previous version**. Review any legacy copy before authorizing replacement. A different container or ambiguous companion may need manual review. Select a row with an authorized skip to see its seven-day put.io cleanup date or choose **Keep on put.io**. Cleanup rechecks the account, the exact cloud file, and the surviving library copy before it can run.
+
 ### Clean up media for Jellyfin
 
 Open the row actions of a verified video in **Downloads** and choose **Edit media**. Review the suggested title and destination, choose a different result, enter a filename with the same extension, or keep the current name. **Transfers** offers the same editor when the completed transfer points to one verified download on the selected engine. Your saved video stays on that engine.

@@ -1,3 +1,4 @@
+import type { LibraryVersionDecision } from "./library-version";
 import type { DesktopUpdateStatus } from "./desktop/update-types";
 import type { MediaEdit, MediaPreview, MediaProviderInput, MediaProviderName, MediaProviderReadiness, MediaResult, MediaRule } from "./media";
 export interface RemoteFile {
@@ -9,6 +10,8 @@ export interface RemoteFile {
   crc32?: string;
   sha1?: string;
   updatedAt?: string;
+  isShared?: boolean;
+  isRegularFile?: boolean;
   isFolder: boolean;
   contentType: string;
 }
@@ -23,7 +26,7 @@ export interface RemoteTransfer {
   status: string;
 }
 export type RuleSchedule = { kind: "interval"; seconds: number } | { kind: "daily"; time: string } | { kind: "weekly"; day: number; time: string };
-export interface DownloadOptions { deleteSourceFolders?: boolean; deleteAfterDownload?: boolean; speedLimitBytesPerSecond?: number }
+export interface DownloadOptions { versionProtection?: boolean; deleteSourceFolders?: boolean; deleteAfterDownload?: boolean; speedLimitBytesPerSecond?: number }
 export interface Settings {
   downloadDirectory: string;
   stageDownloads: boolean;
@@ -41,6 +44,7 @@ export interface Settings {
 export interface AutoDownloadRule {
   id: string;
   media?: MediaRule;
+  versionProtection?: boolean;
   folderId: string;
   folderName: string;
   downloadDirectory: string;
@@ -55,6 +59,7 @@ export interface AutoDownloadRule {
 export interface DownloadJob {
   id: string;
   media?: MediaResult;
+  libraryVersion?: LibraryVersionDecision;
   mediaEligible?: boolean;
   fileId: string;
   name: string;
@@ -83,6 +88,7 @@ export interface DownloadJob {
 export interface Snapshot {
   fileMovesSupported?: boolean;
   mediaSupported?: boolean;
+  libraryVersionSupported?: boolean;
   mediaProviders?: MediaProviderReadiness;
   mediaCredentialsEditable?: boolean;
   settings: Settings;
@@ -114,6 +120,7 @@ export interface PutioBridge {
   pause(): Promise<void>;
   resume(): Promise<void>;
   retryDownload(id: string): Promise<void>;
+  reviewLibraryVersion(id: string, action: "download" | "replace" | "restore" | "keep-cloud"): Promise<void>;
   previewMedia(id: string): Promise<MediaPreview>;
   applyMedia(id: string, token: string, edit: MediaEdit): Promise<MediaResult>;
   retryMediaSubtitles(id: string, languages: string[]): Promise<MediaResult>;

@@ -241,7 +241,7 @@ function renderToolbar() {
       actions.append(tool("downloads-edit-media", "Edit media", "rename", () => void editMedia()));
     actions.append(
       tool("downloads-pause", state?.paused ? "Resume downloads and scans" : "Pause downloads and scans", state?.paused ? "play" : "pause", () => void run(() => state?.paused ? api.resume() : api.pause()), state?.target?.status !== "connected"),
-      tool("downloads-retry", "Retry selected download", "refresh", () => void run(() => api.retryDownload(selectedJob!), "Retry queued."), !state?.jobs.some(j => j.id === selectedJob && ["failed", "canceled", "interrupted", "needs-attention", "waiting"].includes(j.status.toLowerCase()))),
+      tool("downloads-retry", "Retry selected download", "refresh", () => void run(() => api.retryDownload(selectedJob!), "Retry queued."), !state?.jobs.some(j => j.id === selectedJob && !j.libraryVersion?.canDownload && ["failed", "canceled", "interrupted", "needs-attention", "waiting"].includes(j.status.toLowerCase()))),
     );
     actions.append(
       tool(
@@ -275,7 +275,8 @@ function renderToolbar() {
   }
   if (current === "transfers" && transfers.some(row => row.id === selectedTransfer && isDeliveredTransfer(row))) {
     const linked = linkedDownload(transfers.find(row => row.id === selectedTransfer));
-    actions.append(tool("transfers-media", linked ? "Edit media" : "Open Downloads", linked ? "rename" : "downloads", openTransferDownload));
+    const edit = !!linked?.mediaEligible && linked.status === "completed" && linked.verification === "verified";
+    actions.append(tool("transfers-media", edit ? "Edit media" : "Open Downloads", edit ? "rename" : "downloads", openTransferDownload));
   }
   if (current === "transfers")
     actions.append(
@@ -976,7 +977,12 @@ function renderDownloads() {
     );
     const status = node("td");
     status.className = "download-status";
-    const statusText = j.status === "unverified" ? "Downloaded - not verified"
+    const statusText = j.libraryVersion?.state === "already-downloaded" ? "Already downloaded"
+      : j.libraryVersion?.state === "kept-existing" ? "Kept existing version"
+      : j.libraryVersion?.state === "needs-review" ? "Needs version review"
+      : j.libraryVersion?.state === "upgraded" ? "Library upgraded"
+      : j.libraryVersion?.state === "restored" ? "Previous version restored"
+      : j.status === "unverified" ? "Downloaded - not verified"
       : j.status === "needs-attention" ? "Needs attention"
       : j.status === "waiting" ? `Waiting${j.retryAt ? ` · Retry at ${compactDate(j.retryAt)}` : ""}`
       : j.status === "copying" ? "Copying"
@@ -993,6 +999,7 @@ function renderDownloads() {
     if (j.cleanupWarning) { const warning = node("div"); setCopyableMessage(warning, presentUserError(j.cleanupWarning, context).message); status.append(warning); }
     if (j.stagingWarning) { const warning = node("div"); setCopyableMessage(warning, presentUserError(j.stagingWarning, context).message); status.append(warning); }
     appendMediaStatus(status, j);
+    appendLibraryVersion(status, j);
     const showingCopy = j.deliveryPhase === "copying" && ["copying", "paused", "needs-attention", "interrupted"].includes(j.status);
     const progress = node("progress");
     progress.max = j.totalBytes || 1;
@@ -1004,7 +1011,8 @@ function renderDownloads() {
       progress,
       node("span", `${size(showingCopy ? (j.deliveryBytesCopied ?? 0) : j.bytesReceived)} / ${j.totalKnown === false ? "Unknown" : size(j.totalBytes)}`),
     );
-    status.append(detail, node("div", `Job limit: ${speedText(j.speedLimitBytesPerSecond ?? 0)}`));
+    if (j.status !== "skipped" || j.bytesReceived > 0) status.append(detail, node("div", `Job limit: ${speedText(j.speedLimitBytesPerSecond ?? 0)}`));
+    else status.append(node("div", "0 bytes downloaded for this request."));
     tr.append(status);
     rowSelect(tr, () => {
       selectedJob = j.id;
@@ -1019,6 +1027,35 @@ function renderDownloads() {
       "No downloads yet. Select a file in Files and choose Download.",
     );
 }
+function appendLibraryVersion(container: HTMLElement, job: DownloadJob) {
+  const decision = job.libraryVersion;
+  if (!decision) return;
+  if (decision.reason) container.append(node("div", decision.reason));
+  if (decision.retainedName) container.append(node("div", `Library copy: ${decision.retainedName}`));
+  if (decision.cleanup) {
+    const date = compactDate(decision.cleanup.dueAt);
+    const label = { scheduled: `Put.io removal scheduled for ${date}`, held: "Put.io removal on hold", removed: "Removed from put.io", kept: "Kept on put.io", unknown: "Put.io removal needs verification" }[decision.cleanup.state];
+    container.append(node("div", label));
+  }
+  if (selectedJob !== job.id || !state?.libraryVersionSupported) return;
+  const action = (key: "download" | "replace" | "restore" | "keep-cloud", label: string) => {
+    const button = node("button", label);
+    button.type = "button";
+    button.addEventListener("click", event => {
+      event.stopPropagation();
+      void (async () => {
+        if ((key === "replace" || key === "restore") && !await ask(label, [], label)) return;
+        await run(() => api.reviewLibraryVersion(job.id, key), key === "keep-cloud" ? "Kept on put.io." : "Version decision saved.");
+      })();
+    });
+    container.append(button);
+  };
+  if (decision.canDownload) action("download", "Download separately");
+  if (decision.canReplace) action("replace", "Use verified upgrade");
+  if (decision.canRestore) action("restore", "Restore previous version");
+  if (decision.cleanup?.state === "scheduled" || decision.cleanup?.state === "held") action("keep-cloud", "Keep on put.io");
+}
+
 const mediaLanguages = [
   ["ar", "Arabic"], ["zh-ca", "Chinese (Cantonese)"], ["zh-cn", "Chinese (simplified)"], ["zh-tw", "Chinese (traditional)"],
   ["cs", "Czech"], ["da", "Danish"], ["nl", "Dutch"], ["en", "English"],
@@ -1086,17 +1123,18 @@ function isDeliveredTransfer(transfer: RemoteTransfer): boolean {
 }
 function linkedDownload(transfer: RemoteTransfer | undefined): DownloadJob | undefined {
   if (!transfer?.fileId || !isDeliveredTransfer(transfer) || !state?.mediaSupported) return;
-  const matches = state.jobs.filter(job => job.fileId === transfer.fileId && job.status === "completed" && job.verification === "verified" && job.mediaEligible);
+  const matches = state.jobs.filter(job => job.fileId === transfer.fileId && ((job.status === "completed" && job.verification === "verified" && job.mediaEligible) || job.status === "skipped"));
   return matches.length === 1 ? matches[0] : undefined;
 }
 function openTransferDownload() {
   const transfer = transfers.find(row => row.id === selectedTransfer);
   if (!transfer || !isDeliveredTransfer(transfer)) return;
-  selectedJob = linkedDownload(transfer)?.id;
+  const linked = linkedDownload(transfer);
+  selectedJob = linked?.id;
   current = "downloads";
   render();
-  if (selectedJob) void editMedia(selectedJob);
-  else showNotice("Select the completed video in Downloads to edit its media.");
+  if (linked?.mediaEligible && linked.status === "completed" && linked.verification === "verified") void editMedia(linked.id);
+  else if (!linked) showNotice("Select the completed video in Downloads to edit its media.");
 }
 async function retrySubtitles(id: string, language: string) {
   const generation = engineGeneration;
@@ -1899,8 +1937,11 @@ function overrides(values: Record<string, string>) {
 }
 async function manualDownload(zip: boolean) {
   const file = selectedFile; if (!file) return;
-  const result = await ask(`${zip ? "Download ZIP" : "Download"}: ${file.name}`, overrideFields(), "Queue download", async values => { overrides(values); });
-  if (result) await run(() => zip ? api.downloadZip(file.id, overrides(result)) : api.downloadFile(file.id, overrides(result)), "Download queued.");
+  const protect = !zip && state?.libraryVersionSupported === true && /\.(?:mkv|mp4|m4v|avi|mov|webm|ts|mpeg|mpg)$/i.test(file.name);
+  const fields = overrideFields();
+  if (protect) fields.unshift({ name: "version-protection", label: "Check for an existing library version", type: "checkbox", value: "false" });
+  const result = await ask(`${zip ? "Download ZIP" : "Download"}: ${file.name}`, fields, "Queue download", async values => { overrides(values); });
+  if (result) await run(() => zip ? api.downloadZip(file.id, overrides(result)) : api.downloadFile(file.id, { ...overrides(result), ...(protect ? { versionProtection: result["version-protection"] === "true" } : {}) }), "Download request saved.");
 }
 async function addRule() {
   const folder = selectedFile?.isFolder ? selectedFile : undefined;
@@ -1915,6 +1956,7 @@ async function ruleDialog(folder: { id: string; name: string }, existing?: AutoD
   const schedule = existing?.schedule;
   const generation = engineGeneration;
   const mediaSupported = state?.mediaSupported === true;
+  const versionSupported = state?.libraryVersionSupported === true;
   let prepared = existing?.downloadDirectory ?? "";
   const result = await ask(`${existing ? "Edit" : "Create"} auto download: ${folder.name}`, [
     { name: "directory", label: existing ? "Destination (existing path; enter a relative folder to change)" : `Folder beneath ${state!.target?.mode === "remote" ? "server" : "local"} download root`, value: existing?.downloadDirectory ?? folder.name, required: true },
@@ -1929,6 +1971,7 @@ async function ruleDialog(folder: { id: string; name: string }, existing?: AutoD
       { name: "media-enabled", label: "Clean up media for Jellyfin", type: "checkbox", value: String(existing?.media?.enabled ?? false) },
       languageField(existing?.media?.languages, "media-enabled=true"),
     ] : []),
+    ...(versionSupported ? [{ name: "version-protection", label: "Protect existing library versions", type: "checkbox" as const, value: String(existing?.versionProtection ?? false) }] : []),
     ...overrideFields(existing),
   ], existing ? "Save rule" : "Add rule", async values => {
     if (generation !== engineGeneration) throw new Error("The selected engine changed. Open the rule again.");
@@ -1939,7 +1982,7 @@ async function ruleDialog(folder: { id: string; name: string }, existing?: AutoD
     if (!existing || values.directory !== existing.downloadDirectory) prepared = await api.prepareRuleDirectory(values.directory);
     const recurrence = values.schedule === "interval" ? { kind: "interval" as const, seconds: Number(values.seconds) } : values.schedule === "daily" ? { kind: "daily" as const, time: values.time } : values.schedule === "weekly" ? { kind: "weekly" as const, day: Number(values.day), time: values.time } : undefined;
     if (generation !== engineGeneration) throw new Error("The selected engine changed. Open the rule again.");
-    const rule = { ...(mediaSupported ? { media: { enabled: values["media-enabled"] === "true", languages: splitLanguages(values["media-languages"]) } } : {}), folderId: folder.id, folderName: folder.name, downloadDirectory: prepared, extensions: values.extensions.split(",").map(x => x.trim()).filter(Boolean), minSizeBytes: Math.round(minimum * 1048576), keepFolderStructure: values.structure === "true", schedule: recurrence, ...overrides(values) };
+    const rule = { ...(versionSupported ? { versionProtection: values["version-protection"] === "true" } : {}), ...(mediaSupported ? { media: { enabled: values["media-enabled"] === "true", languages: splitLanguages(values["media-languages"]) } } : {}), folderId: folder.id, folderName: folder.name, downloadDirectory: prepared, extensions: values.extensions.split(",").map(x => x.trim()).filter(Boolean), minSizeBytes: Math.round(minimum * 1048576), keepFolderStructure: values.structure === "true", schedule: recurrence, ...overrides(values) };
     if (existing) await api.updateRule(existing.id, rule); else await api.addRule(rule);
   }, mediaSupported ? "Media cleanup puts verified matches in Jellyfin folders under this destination. Other files follow Keep folder structure. Select languages for existing subtitle downloads." : "Update the Remote server to use media cleanup.");
   if (result) await run(async () => { state = await api.getState(); render(); }, existing ? "Rule saved." : "Rule added.");

@@ -118,6 +118,8 @@ export class PutioApi {
       ...(typeof f.crc32 === "string" && f.crc32 ? { crc32: f.crc32 } : {}),
       ...(typeof f.sha1 === "string" && f.sha1 ? { sha1: f.sha1 } : {}),
       ...(typeof f.updated_at === "string" ? { updatedAt: f.updated_at } : {}),
+      ...(f.file_type === "FILE" || f.file_type === "VIDEO" ? { isRegularFile: true } : {}),
+      ...(typeof f.is_shared === "boolean" ? { isShared: f.is_shared } : {}),
       isFolder: f.file_type === "FOLDER",
       contentType: String(f.content_type || ""),
     };
@@ -221,6 +223,11 @@ export class PutioApi {
       finally { waitController.abort(); signal?.removeEventListener("abort", stopWait); }
     }
     throw new PutioRequestError("transient", "ZIP creation timed out.");
+  }
+  async accountIdentity(signal?: AbortSignal): Promise<string | undefined> {
+    const account = await this.request("account/info", undefined, signal);
+    const id = String(account.info?.user_id ?? account.info?.id ?? account.user_id ?? "");
+    return /^[1-9][0-9]{0,19}$/.test(id) ? id : undefined;
   }
   async validateToken(candidate: string) {
     await new PutioApi(() => candidate, this.base, this.transport, this.runtime).request(

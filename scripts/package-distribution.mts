@@ -7,7 +7,7 @@ const out=path.join('release',`PutioManager-${platform}-${arch}-distribution`);
 try { await lstat(out); throw new Error('Distribution output already exists. Build in a clean checkout.'); }
 catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
 await mkdir(path.join(out,'headless'),{recursive:true});
-for (const name of ['core','engine','remote','server','messages','shared.js','media.js']) await cp(path.join('dist',name),path.join(out,'headless',name),{recursive:true});
+for (const name of ['core','engine','remote','server','messages','shared.js','media.js','library-version.js']) await cp(path.join('dist',name),path.join(out,'headless',name),{recursive:true});
 await cp(process.execPath,path.join(out,platform==='win32'?'node.exe':'node'));
 // macOS frameworks contain relative links; keep them relative in the portable copy.
 await cp(path.join('release',`PutioManager-${platform}-${arch}`),path.join(out,'desktop'),{recursive:true,verbatimSymlinks:true});

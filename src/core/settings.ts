@@ -87,7 +87,7 @@ export class SettingsStore {
             (r.deleteSourceFolders !== undefined && typeof r.deleteSourceFolders !== "boolean") ||
             (r.deleteAfterDownload !== undefined && typeof r.deleteAfterDownload !== "boolean") ||
             (r.speedLimitBytesPerSecond !== undefined && (!Number.isSafeInteger(r.speedLimitBytesPerSecond) || r.speedLimitBytesPerSecond < 0)) ||
-            !validSchedule(r.schedule) || (r.media !== undefined && !isMediaRule(r.media)),
+            !validSchedule(r.schedule) || (r.versionProtection !== undefined && typeof r.versionProtection !== "boolean") || (r.media !== undefined && !isMediaRule(r.media)),
         )
       )
         throw new Error("Invalid saved rules.");

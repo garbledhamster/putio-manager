@@ -25,6 +25,7 @@ const bridge: PutioBridge = {
   retryDownload: (id) => invoke("retryDownload", id),
   previewMedia: id => invoke("previewMedia", id),
   applyMedia: (id, token, edit) => invoke("applyMedia", id, token, edit),
+  reviewLibraryVersion: (id, action) => invoke("reviewLibraryVersion", id, action),
   retryMediaSubtitles: (id, languages) => invoke("retryMediaSubtitles", id, languages),
   saveMediaProviders: input => invoke("saveMediaProviders", input),
   openMediaProviderPage: provider => invoke("openMediaProviderPage", provider),

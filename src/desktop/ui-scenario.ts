@@ -209,6 +209,7 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
     await click("#files-rule");
     await waitFor("document.querySelector('#dialog')?.open && !document.querySelector('#dialog-media-enabled')?.checked", "opt-in rule form");
     await click("#dialog-media-enabled");
+    await click("#dialog-version-protection");
     await click("#dialog-fields details summary");
     await click("#dialog-media-languages-en");
     await click("#dialog-media-languages-es");
@@ -217,7 +218,7 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
     await click("#nav-rules");
     await click("#rules-table tbody tr");
     await click("#rules-edit");
-    await waitFor("document.querySelector('#dialog-media-enabled')?.checked && document.querySelector('#dialog-media-languages-en')?.checked && document.querySelector('#dialog-media-languages-es')?.checked", "saved rule languages in Auto Downloads");
+    await waitFor("document.querySelector('#dialog-media-enabled')?.checked && document.querySelector('#dialog-media-languages-en')?.checked && document.querySelector('#dialog-media-languages-es')?.checked && document.querySelector('#dialog-version-protection')?.checked", "saved media and version settings in Auto Downloads");
     await click("#dialog-cancel");
     await waitFor("!document.querySelector('#dialog')?.open", "rule editor closed");
     await exerciseMediaEditor();

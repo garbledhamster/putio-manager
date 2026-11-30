@@ -47,8 +47,11 @@ export class RemoteEngine implements EngineClient {
       throw new Error("Use an SSH tunnel or server credential files to save media credentials.");
     const snapshot = await this.getSnapshot();
     const media = command === "previewMedia" || command === "applyMedia" || command === "retryMediaSubtitles";
+    const versionAction = command === "reviewLibraryVersion";
+    const protectedDownload = command === "downloadFile" && (args[1] as { versionProtection?: boolean } | undefined)?.versionProtection === true;
+    if ((versionAction || protectedDownload) && !snapshot.libraryVersionSupported) throw new Error("Update the remote engine to manage library versions.");
     if ((media || command === "saveMediaProviders") && !snapshot.mediaSupported) throw new Error("Update the remote engine to edit media.");
-    return this.request("/v2/commands", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ command, args, requestId }), ...(command === "saveMediaProviders" ? { redirect: "error" as const } : {}) }, media ? 90000 : 15000);
+    return this.request("/v2/commands", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ command, args, requestId }), ...(command === "saveMediaProviders" ? { redirect: "error" as const } : {}) }, media || versionAction || protectedDownload ? 90000 : 15000);
   }
   subscribe(listener: (snapshot: EngineSnapshot) => void, onError?: (error: Error) => void) {
     const controller = new AbortController(); this.controllers.add(controller);

@@ -6,7 +6,7 @@ import { connectDevice } from "../core/device-auth";
 import { DownloadQueue, DownloadRecovery, DownloadRuntime, downloadProcessInstance, recoverPublished, discardOwnedPartial, discardOwnedStage, releaseStageAnchor, releaseStagedAnchors, ensureSafeDirectory, pathIdentity, samePath } from "../core/downloads";
 import { RuleScanner, safeName } from "../core/rules";
 import { CredentialAdapter, SettingsStore, validSchedule } from "../core/settings";
-import { AutoDownloadRule, DownloadJob, RemoteFile, Settings } from "../shared";
+import { AutoDownloadRule, DownloadJob, DownloadOptions, RemoteFile, Settings } from "../shared";
 import { EngineClient, EngineCommand, EngineSnapshot } from "./contracts";
 import { acquireStateLock } from "./state-lock";
 import { storageStatus } from "./storage";
@@ -14,6 +14,11 @@ import { isMediaProviderInput, MediaEdit, MediaIdentity, MediaPreview, MediaProv
 import { isMediaVideo, searchMedia, planMedia } from "../core/media-metadata";
 import { collectSubtitles } from "../core/media-subtitles";
 import { verifyMediaFile, writeMediaNfo, companionProof } from "../core/media-files";
+import { captureLibraryFile, findLibraryCopy, verifyLibraryFile, type LibraryCopy, type TrustedLibraryCandidate } from "../core/library-version-detection";
+import { checkLibraryPlayback, compareLibraryVersions, fingerprintLibraryVideo, probeLibraryVideo, probeOriginalVideoPrefix, type LibraryVersionReason } from "../core/library-version-quality";
+import { LibraryVersionCleanup, createCleanupReceipt, type CleanupDisposition, type CleanupReceipt } from "../core/library-version-cleanup";
+import { planLibraryReplacement, replaceLibraryCopy, restoreLibraryCopy, type LibraryReplacementIntent } from "../core/library-version-replacement";
+import type { LibraryVersionDecision } from "../library-version";
 
 export interface QuiescentEngineOwner { close(): Promise<void> }
 export class EngineStartupFailure extends Error {
@@ -34,14 +39,16 @@ export interface EngineOptions {
   downloadRuntime?: DownloadRuntime;
   stagedCloseAdapter?: import("../core/staged-delivery").CloseAdapter;
   mediaProviders?: MediaProviderInput;
+  ffprobePath?: string;
+  ffmpegPath?: string;
 }
 type FolderCleanup = { ancestry: string[]; ruleId?: string; ruleRoot?: string; extensions: string[]; minSizeBytes: number };
 type StagingPolicy = { root: string; rootDev: string; rootIno: string; namespace: string; maxBytes: number; minimumFreeBytes: number };
-type Description = { mediaCanceled?: boolean; media?: MediaRule; mediaIdentity?: MediaIdentity; mediaDestination?: string; staging?: StagingPolicy; file: RemoteFile; dir: string; root: string; zip: boolean; cleanup: boolean; deleteSourceFolders?: boolean; folderCleanupKeep?: boolean; folderCleanup?: FolderCleanup; speedLimitBytesPerSecond?: number };
+type Description = { versionProtection?: boolean; versionAccount?: string; versionRequested?: string; versionRetainCloud?: boolean; versionRuleId?: string; versionCleanupRules?: string[]; versionCleanupManual?: "explicit" | "inherited"; versionCleanupKey?: string; versionRetained?: LibraryCopy; versionCandidate?: { original: LibraryCopy; dir: string; staged: boolean; discarded?: boolean }; versionReplacement?: LibraryReplacementIntent; mediaCanceled?: boolean; media?: MediaRule; mediaIdentity?: MediaIdentity; mediaDestination?: string; staging?: StagingPolicy; file: RemoteFile; dir: string; root: string; zip: boolean; cleanup: boolean; deleteSourceFolders?: boolean; folderCleanupKeep?: boolean; folderCleanup?: FolderCleanup; speedLimitBytesPerSecond?: number };
 type FolderCandidate = { jobId: string; folderId: string; description: Description };
 type Receipt = { fingerprint: string; jobId: string };
 type StagingProbe = { root: string; rootDev: string; rootIno: string; name: string; owned?: { dev: string; ino: string } };
-type State = { version: 1; stagingProbe?: StagingProbe; id: string; paused: boolean; stagingNotice?: string; jobs: DownloadJob[]; descriptions: Record<string, Description>; receipts: Record<string, Receipt>; recovery?: Record<string, DownloadRecovery> };
+type State = { version: 1; versionCleanups?: Record<string, CleanupReceipt>; stagingProbe?: StagingProbe; id: string; paused: boolean; stagingNotice?: string; jobs: DownloadJob[]; descriptions: Record<string, Description>; receipts: Record<string, Receipt>; recovery?: Record<string, DownloadRecovery> };
 const id = (value: unknown): string => {
   if (typeof value !== "string" || !/^\d{1,20}$/.test(value)) throw new Error("Invalid remote ID.");
   return value;
@@ -85,6 +92,40 @@ export class ApplicationEngine implements EngineClient {
   private mediaFlights = new Set<string>();
   private mediaControllers = new Map<string, AbortController>();
   private mediaTasks = new Map<string, Promise<unknown>>();
+  private versionFlight?: Promise<void>;
+  private cleanupFlight?: Promise<void>;
+  private versionTasks = new Map<string, AbortController>();
+  private versionRecovered = new Set<string>();
+  private cleanupCheckAfter = 0;
+  private cleanupSessionToken?: string;
+  private versionCloudKeeps = new Set<string>();
+  private readonly versionCleanup = new LibraryVersionCleanup({
+    getAccount: async () => {
+      const token = this.cleanupSessionToken;
+      if (!token || token !== this.store.token) return;
+      const account = await this.api.accountIdentity(this.shutdownSignal.signal);
+      return this.store.token === token ? account : undefined;
+    },
+    getFile: async fileId => {
+      try {
+        const file = await this.api.getFile(id(fileId), this.shutdownSignal.signal);
+        return file.isRegularFile ? file : { ...file, isShared: undefined };
+      }
+      catch (error) { if (error instanceof PutioRequestError && error.kind === "missing" && error.status === 404) return null; throw error; }
+    },
+    verifyLocal: async copy => {
+      const root = await this.validateDirectory(copy.root);
+      return samePath(root, copy.root) && await verifyLibraryFile(copy, this.shutdownSignal.signal);
+    },
+    allowed: receipt => this.allowVersionCleanup(receipt),
+    persist: receipt => this.saveVersionCleanup(receipt),
+    deleteFile: async fileId => {
+      this.ensureOpen();
+      if (this.state.paused || this.versionTasks.size || !this.cleanupSessionToken || this.store.token !== this.cleanupSessionToken || this.versionCloudKeeps.has(fileId))
+        throw new Error("Put.io removal authorization changed.");
+      await this.api.deleteFile(id(fileId));
+    },
+  });
   private linkGeneration = 0;
   private linkAbort?: AbortController;
   private connectionBeforeLink: EngineSnapshot["connection"] = { status: "disconnected" };
@@ -95,7 +136,7 @@ export class ApplicationEngine implements EngineClient {
     this.queue = new DownloadQueue(() => this.store.settings.parallelDownloads, () => { const changed = this.queueChanged(); void changed?.catch(() => {}); return changed; }, options.transport, () => this.persist(), () => this.store.settings.speedLimitBytesPerSecond, { runtime: options.downloadRuntime, stagingLimits: () => ({ maxBytes: this.store.settings.stagingMaxBytes, minimumFreeBytes: this.store.settings.stagingMinimumFreeBytes }), stagedCloseAdapter: options.stagedCloseAdapter });
     this.scanner = new RuleScanner(async (folder) => { const files = await this.api.listFiles(folder, this.shutdownSignal.signal); this.ensureOpen(); return files; }, async (file, dir, root, rule, ancestry) => {
       if (this.closed || this.state.paused) return;
-      await this.enqueue({ file, dir, root, zip: false, cleanup: rule.deleteAfterDownload ?? this.store.settings.deleteAfterDownload, deleteSourceFolders: rule.deleteSourceFolders ?? this.store.settings.deleteSourceFolders, folderCleanupKeep: rule.deleteSourceFolders === false, folderCleanup: { ancestry, ruleId: rule.id, ruleRoot: rule.folderId, extensions: [...rule.extensions], minSizeBytes: rule.minSizeBytes }, speedLimitBytesPerSecond: rule.speedLimitBytesPerSecond ?? this.store.settings.speedLimitBytesPerSecond, media: rule.media ? structuredClone(rule.media) : undefined });
+      await this.enqueue({ file, dir, root, zip: false, cleanup: rule.deleteAfterDownload ?? this.store.settings.deleteAfterDownload, deleteSourceFolders: rule.deleteSourceFolders ?? this.store.settings.deleteSourceFolders, folderCleanupKeep: rule.deleteSourceFolders === false, folderCleanup: { ancestry, ruleId: rule.id, ruleRoot: rule.folderId, extensions: [...rule.extensions], minSizeBytes: rule.minSizeBytes }, speedLimitBytesPerSecond: rule.speedLimitBytesPerSecond ?? this.store.settings.speedLimitBytesPerSecond, media: rule.media ? structuredClone(rule.media) : undefined, versionProtection: rule.versionProtection, versionRuleId: rule.id, versionRetainCloud: rule.deleteAfterDownload === false });
     });
   }
   static async create(options: EngineOptions): Promise<ApplicationEngine> {
@@ -159,18 +200,19 @@ export class ApplicationEngine implements EngineClient {
       if (job.status === "cleaning") { job.status = "completed"; job.error = "Downloaded locally; remote cleanup outcome is unknown."; }
       if (["downloading", "copying", "recovering", "finalizing", "restarting"].includes(job.status)) { job.status = "interrupted"; job.error = "Interrupted by engine restart; retry explicitly."; job.speed = 0; }
       let valid = false;
+      const archivedVersion = job.status === "skipped" || (!!job.libraryVersion?.canDownload && !description?.versionCandidate);
       if (description) {
         try {
           if (!description.file || description.file.id !== job.fileId || typeof description.file.name !== "string" || typeof description.zip !== "boolean" || typeof description.cleanup !== "boolean") throw new Error();
           const originalRoot = description.root;
-          const root = await engine.validateDirectory(originalRoot);
+          const root = description.versionCandidate ? await engine.versionCandidateRoot(description, job.id) : await engine.validateDirectory(originalRoot);
           if (typeof description.dir !== "string" || !path.isAbsolute(description.dir)) throw new Error();
           const rel = path.relative(originalRoot, description.dir);
           if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) throw new Error();
           const expected = path.join(await fs.realpath(root), rel, safeName(description.file.name));
           const savedRecovery = engine.state.recovery?.[job.id];
-          if (!samePath(expected, savedRecovery?.requestedDestination ?? job.destination)) throw new Error();
-          if (!samePath(expected, job.destination)) {
+          if (!samePath(expected, archivedVersion && !description.versionCandidate ? description.versionRequested ?? "" : savedRecovery?.requestedDestination ?? job.destination)) throw new Error();
+          if (!archivedVersion && !samePath(expected, job.destination)) {
             const destinationRel = path.relative(root, job.destination);
             if (!destinationRel || destinationRel === ".." || destinationRel.startsWith(`..${path.sep}`) || path.isAbsolute(destinationRel)) throw new Error();
             if (!description.mediaDestination || !samePath(description.mediaDestination, job.destination)) throw new Error();
@@ -181,6 +223,13 @@ export class ApplicationEngine implements EngineClient {
         } catch { delete engine.state.descriptions[job.id]; }
       }
       const recovery = engine.state.recovery[job.id];
+      if (valid && description?.versionCandidate?.discarded) {
+        engine.queue.jobs.push(job); continue;
+      }
+      if (archivedVersion) {
+        if (!valid) { job.status = "needs-attention"; job.libraryVersion = { state: "needs-review", reason: "The saved library decision could not be verified." }; }
+        engine.queue.jobs.push(job); continue;
+      }
       if (recovery?.mediaMove) { job.status = "needs-attention"; job.error = "Media edit was interrupted; inspect its saved copies."; job.speed = 0; engine.queue.jobs.push(job); if (valid && description) pendingMediaMoves.push({ job, description, recovery }); continue; }
       if (valid && recovery?.mediaRenamed && recovery.delivery) {
         try { await verifyMediaFile(description.root, job.destination, recovery); job.status = "completed"; job.error = undefined; }
@@ -261,6 +310,7 @@ export class ApplicationEngine implements EngineClient {
     engine.queue.paused = engine.state.paused;
     engine.queue.pump();
     engine.scheduleAutomaticMedia();
+    engine.scheduleLibraryVersions();
     engine.resetTimer();
     if (engine.store.token) {
       engine.connection = { status: "checking" };
@@ -383,7 +433,7 @@ export class ApplicationEngine implements EngineClient {
     return { url, file, ...(file.sizeKnown ? { expectedBytes: file.size } : {}), crc32: file.crc32, sha1: file.sha1 };
   }; }
   private cleanup(d: Description, jobId: string) {
-    if (!d.cleanup) return undefined;
+    if (d.versionCandidate || !d.cleanup) return undefined;
     return async () => {
       this.ensureOpen(); await this.api.deleteFile(d.file.id); this.ensureOpen();
       if (d.deleteSourceFolders && !d.file.isFolder && !d.zip && d.folderCleanup) {
@@ -396,6 +446,483 @@ export class ApplicationEngine implements EngineClient {
       return false;
     };
   }
+  private versionCleanupKey(account: string, fileId: string): string {
+    return JSON.stringify([account, fileId]);
+  }
+  private versionCleanupDisplay(receipt: CleanupReceipt): NonNullable<LibraryVersionDecision["cleanup"]> {
+    const states = { pending: "scheduled", held: "held", "in-flight": "unknown", canceled: "kept", removed: "removed" } as const;
+    return { state: states[receipt.state], dueAt: new Date(receipt.dueAt).toISOString() };
+  }
+  private async saveVersionCleanup(receipt: CleanupReceipt): Promise<void> {
+    const entries = this.state.versionCleanups ??= {};
+    const key = this.versionCleanupKey(receipt.accountId, receipt.source.id);
+    const previous = entries[key];
+    if (previous?.state === receipt.state && previous.reason === receipt.reason && previous.dueAt === receipt.dueAt) return;
+    entries[key] = receipt;
+    try { await this.persist(); }
+    catch (error) { if (previous) entries[key] = previous; else delete entries[key]; throw error; }
+    this.emit();
+  }
+  private async allowVersionCleanup(receipt: CleanupReceipt): Promise<boolean> {
+    if (this.closed || this.state.paused || this.versionTasks.size || !this.store.token || this.versionCloudKeeps.has(receipt.source.id)) return false;
+    const explicitlyKept = Object.values(this.state.descriptions).some(source => source.versionRetainCloud &&
+      source.file.id === receipt.source.id && (!source.versionAccount || source.versionAccount === receipt.accountId));
+    if (explicitlyKept) return false;
+    const key = this.versionCleanupKey(receipt.accountId, receipt.source.id);
+    const descriptions = this.queue.jobs.flatMap(job => {
+      const source = this.state.descriptions[job.id];
+      return source?.versionCleanupKey === key && source.versionAccount === receipt.accountId &&
+        job.status === "skipped" && source.file.id === receipt.source.id ? [source] : [];
+    });
+    if (!descriptions.length || descriptions.some(source => source.versionRetainCloud)) return false;
+    return descriptions.some(source => {
+      if (!source.versionProtection) return false;
+      if (source.versionCleanupManual === "explicit" || (source.versionCleanupManual === "inherited" && this.store.settings.deleteAfterDownload)) return true;
+      const ruleIds = source.versionCleanupRules ?? (source.versionRuleId && source.cleanup ? [source.versionRuleId] : []);
+      return this.store.rules.some(rule => ruleIds.includes(rule.id) && rule.versionProtection === true && (rule.deleteAfterDownload ?? this.store.settings.deleteAfterDownload));
+    });
+  }
+  private scheduleVersionCleanup(now: number): void {
+    if (this.closed || this.state.paused || this.cleanupFlight || this.versionTasks.size || now < this.cleanupCheckAfter) return;
+    const due = Object.values(this.state.versionCleanups ?? {}).filter(receipt =>
+      receipt && ["pending", "held", "in-flight"].includes(receipt.state) &&
+      Number.isFinite(receipt.dueAt) && receipt.dueAt <= now);
+    if (!due.length) return;
+    this.cleanupCheckAfter = now + 60000;
+    this.cleanupSessionToken = this.store.token;
+    const task = (async () => {
+      for (const receipt of due) {
+        if (this.closed || this.state.paused) return;
+        await this.versionCleanup.process(receipt, now);
+      }
+    })();
+    this.cleanupFlight = task;
+    void this.track(task).catch(() => {}).finally(() => {
+      if (this.cleanupFlight === task) { this.cleanupFlight = undefined; this.cleanupSessionToken = undefined; this.scheduleLibraryVersions(); }
+    });
+  }
+  private linkVersionCleanup(source: Description, copy: LibraryCopy, disposition: CleanupDisposition, policy = source): void {
+    if (!source.versionAccount || (!policy.cleanup && !policy.versionRetainCloud)) return;
+    if (policy.cleanup && !policy.versionRetainCloud && policy.versionRuleId) {
+      const rules = source.versionCleanupRules ??= [];
+      if (!rules.includes(policy.versionRuleId) && rules.length < 128) rules.push(policy.versionRuleId);
+    }
+    if (policy.cleanup && !policy.versionRetainCloud && !policy.versionRuleId)
+      source.versionCleanupManual = policy.versionCleanupManual ?? "inherited";
+    const key = this.versionCleanupKey(source.versionAccount, source.file.id);
+    const entries = this.state.versionCleanups ??= {};
+    if (!entries[key] && policy.cleanup && !policy.versionRetainCloud && !this.versionCloudKeeps.has(source.file.id)) {
+      const file = source.file.isRegularFile ? source.file : { ...source.file, isShared: undefined };
+      entries[key] = createCleanupReceipt(source.versionAccount, file, copy, this.now(), disposition);
+    }
+    if (entries[key] || policy.versionRetainCloud) source.versionCleanupKey = key;
+  }
+  private async versionWorkspace(libraryRoot: string, create: boolean): Promise<string> {
+    const workspace = path.join(this.options.stateDirectory, "library-version-files");
+    const mayOverlap = (a: string, b: string) => {
+      const relative = path.relative(a, b);
+      return !relative || (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`));
+    };
+    for (const root of [libraryRoot, ...this.roots.map(item => item.path), this.store.settings.downloadDirectory].filter(Boolean)) {
+      if (mayOverlap(root, workspace) || mayOverlap(workspace, root)) throw new Error("Protected version storage overlaps the library.");
+    }
+    if (create) {
+      try { await fs.mkdir(workspace, { mode: 0o700 }); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+    }
+    await ensureSafeDirectory(this.options.stateDirectory, workspace, false);
+    const stat = await fs.lstat(workspace);
+    if (!stat.isDirectory() || stat.isSymbolicLink() || (process.platform !== "win32" && ((stat.mode & 0o077) !== 0 ||
+        (typeof process.getuid === "function" && stat.uid !== process.getuid())))) throw new Error("Protected version storage is unavailable.");
+    return workspace;
+  }
+  private async versionCandidateRoot(source: Description, jobId: string): Promise<string> {
+    const candidate = source.versionCandidate;
+    if (!candidate || !/^[0-9a-f-]{36}$/i.test(jobId)) throw new Error("Saved version candidate is invalid.");
+    const libraryRoot = await this.validateDirectory(candidate.original.root);
+    const workspace = await this.versionWorkspace(libraryRoot, false);
+    if (!samePath(workspace, source.root) || !samePath(path.join(workspace, jobId), source.dir)) throw new Error("Saved version candidate is outside protected storage.");
+    return workspace;
+  }
+  private libraryIdentityMatches(first?: MediaIdentity, second?: MediaIdentity): boolean {
+    return !!first && !!second && first.kind === second.kind && first.tmdbId === second.tmdbId &&
+      (first.kind === "movie" || (first.season === second.season && first.episode === second.episode));
+  }
+  private versionHistory(source: Description, identity?: MediaIdentity): TrustedLibraryCandidate[] {
+    const candidates: TrustedLibraryCandidate[] = [];
+    for (const job of [...this.queue.jobs].reverse()) {
+      const previous = this.state.descriptions[job.id], record = this.state.recovery?.[job.id];
+      if (!previous || !record || previous.zip || job.status !== "completed") continue;
+      const installed = previous.versionReplacement?.phase === "installed" ? previous.versionReplacement.installed : undefined;
+      if (previous.versionCandidate && !installed) continue;
+      const root = installed?.root ?? previous.root;
+      if (!samePath(root, source.root)) continue;
+      const match = installed?.identity ?? job.media?.identity ?? previous.mediaIdentity;
+      const accountMatches = !!source.versionAccount && previous.versionAccount === source.versionAccount;
+      if (!this.libraryIdentityMatches(identity, match) &&
+          !(source.file.sha1 && source.file.sha1.toLowerCase() === record.source?.sha1?.toLowerCase()) &&
+          !(source.file.id === job.fileId && accountMatches)) continue;
+      const p = installed?.proof;
+      candidates.push({ path: installed?.path ?? job.destination, root, managedJobId: job.id, identity: match,
+        source: record.source, finalization: p ? { phase: "published", verification: "verified", ...p } : record.finalization, accountMatches });
+      if (candidates.length === 20) break;
+    }
+    return candidates;
+  }
+  private versionReason(reason: LibraryVersionReason): string {
+    return ({
+      "probe-unavailable": "The video streams could not be verified.",
+      "edition-uncertain": "The title or edition could not be confirmed.",
+      "runtime-differs": "The runtimes differ.",
+      "suspected-upscale": "The incoming release may be an upscale.",
+      "playback-incompatible": "The playback formats need review.",
+      "video-tradeoff": "The video formats or color settings differ.",
+      "tracks-differ": "Audio, subtitle, or accessibility tracks differ.",
+      "higher-resolution": "The incoming copy has higher verified resolution.",
+      "lower-resolution": "The library has higher verified resolution.",
+      "better-audio": "The incoming copy has better audio with the same video stream.",
+      "worse-audio": "The library copy has better audio with the same video stream.",
+      "equivalent": "The library has an equivalent version.",
+      "quality-uncertain": "Neither version has a verified advantage.",
+    } as const)[reason];
+  }
+  private async saveSkippedVersion(source: Description, jobId: string, decision: LibraryVersionDecision,
+    receipt?: { requestId: string; fingerprint: string }, copy?: LibraryCopy, disposition?: CleanupDisposition): Promise<string> {
+    const job: DownloadJob = {
+      id: jobId, fileId: source.file.id, name: source.file.name, destination: copy?.path ?? source.versionRequested!,
+      status: disposition ? "skipped" : "needs-attention", bytesReceived: 0, totalBytes: source.file.size, speed: 0,
+      totalKnown: source.file.sizeKnown, addedAt: new Date(this.now()).toISOString(), libraryVersion: decision,
+    };
+    if (disposition) job.completedAt = job.addedAt;
+    this.queue.jobs.push(job);
+    this.state.descriptions[jobId] = source;
+    const existingCleanupKeys = new Set(Object.keys(this.state.versionCleanups ?? {}));
+    if (copy && disposition) { source.versionRetained = copy; this.linkVersionCleanup(source, copy, disposition); }
+    if (receipt) this.state.receipts[receipt.requestId] = { fingerprint: receipt.fingerprint, jobId };
+    try { await this.persist(); }
+    catch (error) {
+      this.queue.jobs.splice(this.queue.jobs.indexOf(job), 1);
+      delete this.state.descriptions[jobId];
+      if (receipt) delete this.state.receipts[receipt.requestId];
+      if (source.versionCleanupKey && !existingCleanupKeys.has(source.versionCleanupKey)) delete this.state.versionCleanups?.[source.versionCleanupKey];
+      throw error;
+    }
+    this.emit();
+    return jobId;
+  }
+  private async inspectLibraryVersion(source: Description, jobId: string,
+    receipt?: { requestId: string; fingerprint: string }, explicit = false): Promise<string | undefined> {
+    if (source.zip || !isMediaVideo(source.file.name) || (!source.versionProtection && !source.versionRetainCloud)) return;
+    const signal = AbortSignal.any([this.shutdownSignal.signal, AbortSignal.timeout(60000)]);
+    source.versionRequested = path.join(source.dir, safeName(source.file.name));
+    const tokenAtStart = this.store.token;
+    source.versionAccount = await this.api.accountIdentity(signal).catch(() => undefined);
+    if (source.versionRetainCloud) {
+      const entries = Object.values(this.state.versionCleanups ?? {}).filter(entry => entry.source.id === source.file.id &&
+        (!source.versionAccount || entry.accountId === source.versionAccount));
+      for (const entry of entries) {
+        this.versionCloudKeeps.add(source.file.id);
+        await this.versionCleanup.keep(entry);
+      }
+    }
+    if (!source.versionProtection) return;
+    try {
+      const refreshed = await this.api.getFile(source.file.id, signal);
+      if (refreshed.id === source.file.id && !refreshed.isFolder && refreshed.name === source.file.name) source.file = refreshed;
+    } catch { /* The original file remains eligible for the ordinary download path. */ }
+    let identity: MediaIdentity | undefined;
+    const token = this.mediaProviders().tmdbToken;
+    if (token) {
+      const result = await searchMedia(source.file.name, token, this.options.transport ?? fetch, signal).catch(() => undefined);
+      if (result?.recommended !== undefined) identity = result.identities[result.recommended];
+    }
+    if (identity) source.mediaIdentity = identity;
+    const previous = this.queue.jobs.find(job => {
+      const prior = this.state.descriptions[job.id];
+      return prior?.versionRequested && samePath(prior.versionRequested, source.versionRequested!) && job.fileId === source.file.id &&
+        (source.versionAccount ? source.versionAccount === prior.versionAccount : !prior.versionAccount) &&
+        (job.status === "skipped" || (job.status !== "canceled" && (job.libraryVersion?.state === "needs-review" || !!prior.versionCandidate)));
+    });
+    if (previous && source.versionRetainCloud) {
+      const d = this.state.descriptions[previous.id], key = d.versionCleanupKey;
+      const pending = key ? this.state.versionCleanups?.[key] : undefined;
+      d.versionRetainCloud = true;
+      if (pending) await this.versionCleanup.keep(pending);
+      await this.persist();
+    }
+    // Existing decisions never suppress a new request after its retained file disappears.
+    if (previous?.status === "skipped") {
+      const earlier = this.state.descriptions[previous.id];
+      const stable = source.file.sha1 ? earlier.file.sha1 === source.file.sha1 && earlier.file.size === source.file.size :
+        !!source.file.updatedAt && !!source.file.crc32 && source.file.updatedAt === earlier.file.updatedAt &&
+          source.file.crc32 === earlier.file.crc32 && source.file.size === earlier.file.size;
+      if (stable && earlier.versionRetained && await verifyLibraryFile(earlier.versionRetained, signal).catch(() => false)) {
+        const receiptKind: CleanupDisposition = previous.libraryVersion?.state === "already-downloaded" ? "duplicate" : "inferior";
+        this.linkVersionCleanup(earlier, earlier.versionRetained, receiptKind, source);
+        if (receipt) this.state.receipts[receipt.requestId] = { fingerprint: receipt.fingerprint, jobId: previous.id };
+        await this.persist(); this.emit();
+        return previous.id;
+      }
+      previous.status = "canceled";
+      previous.libraryVersion = { state: "needs-review", reason: "The previous skip decision no longer describes the library or cloud file." };
+      await this.persist();
+    } else if (previous) return previous.id;
+    const plan = identity ? planMedia(source.root, source.file.name, identity) : undefined;
+    const history = this.versionHistory(source, identity);
+    const found = await findLibraryCopy({ root: source.root, incoming: source.file, mediaIdentity: identity,
+      canonicalPath: plan?.destination, candidates: history, signal }).catch(() => ({ review: true } as const));
+    this.ensureOpen();
+    if (this.state.paused && !explicit) return "";
+    if (tokenAtStart !== this.store.token) throw new Error("The connected account changed.");
+    if (!found) return;
+    if ("review" in found) return this.saveSkippedVersion(source, jobId,
+      { state: "needs-review", reason: "An existing library copy could not be identified safely.", canDownload: true }, receipt);
+    const copy = found.copy;
+    const retainedName = path.basename(copy.path);
+    if (found.exact) return this.saveSkippedVersion(source, jobId, { state: "already-downloaded", retainedName,
+      reason: "The library already has this verified copy." }, receipt, copy, "duplicate");
+    if (!this.libraryIdentityMatches(identity, copy.identity)) return this.saveSkippedVersion(source, jobId,
+      { state: "needs-review", reason: "The edition or episode could not be confirmed.", retainedName, canDownload: true }, receipt);
+    let workspace: string;
+    try { workspace = await this.versionWorkspace(source.root, true); }
+    catch { return this.saveSkippedVersion(source, jobId, { state: "needs-review", retainedName,
+      reason: "Protected comparison storage is unavailable.", canDownload: true }, receipt); }
+    const local = await probeLibraryVideo(copy.path, signal, this.options.ffprobePath);
+    if (!local || !await verifyLibraryFile(copy, signal).catch(() => false)) return this.saveSkippedVersion(source, jobId,
+      { state: "needs-review", reason: "The library video could not be compared. Check FFprobe and the retained file.", retainedName, canDownload: true }, receipt);
+    let claimed;
+    if (source.file.sizeKnown && source.file.size > 0) try {
+      const url = await this.api.downloadUrl(source.file.id, signal);
+      claimed = await probeOriginalVideoPrefix(url, { transport: this.options.transport ?? fetch,
+        filesize: source.file.size, temporaryRoot: workspace, signal, executable: this.options.ffprobePath });
+    } catch { /* Some original formats cannot be probed without staging. */ }
+    this.ensureOpen();
+    if (this.state.paused && !explicit) return "";
+    if (tokenAtStart !== this.store.token) throw new Error("The connected account changed.");
+    const quality = compareLibraryVersions(local, claimed, { sameEdition: true, suspectedUpscale: /\bupscal(?:e|ed|ing)\b/i.test(source.file.name) });
+    if (quality.outcome === "existing") return this.saveSkippedVersion(source, jobId,
+      { state: "kept-existing", reason: this.versionReason(quality.reason), retainedName }, receipt, copy, "inferior");
+    if ((claimed && quality.reason !== "quality-uncertain" && quality.reason !== "tracks-differ" && quality.outcome === "review") ||
+        (!claimed && quality.facts.existingTier && Number(/\b(720|1080|2160)p\b/i.exec(source.file.name)?.[1]) < quality.facts.existingTier)) {
+      return this.saveSkippedVersion(source, jobId, { state: "needs-review", reason: claimed ? this.versionReason(quality.reason) :
+        "The advertised version is lower resolution and could not be verified.", retainedName, canDownload: true }, receipt);
+    }
+    const limit = this.store.settings.stagingMaxBytes;
+    const reserved = Object.values(this.state.descriptions).reduce((sum, entry) => entry.versionCandidate && !entry.versionCandidate.discarded ? sum + entry.file.size : sum, 0);
+    const available = await fs.statfs(workspace, { bigint: true }).then(result => result.bavail * result.bsize, () => 0n);
+    if (!source.file.sizeKnown || source.file.size < 1 || reserved + source.file.size > limit ||
+        available < BigInt(source.file.size + this.store.settings.stagingMinimumFreeBytes)) {
+      return this.saveSkippedVersion(source, jobId, { state: "needs-review", retainedName, reason: "Protected comparison storage has insufficient verified capacity.", canDownload: true }, receipt);
+    }
+    source.versionCandidate = { original: copy, dir: source.dir, staged: this.store.settings.stageDownloads };
+    source.root = workspace;
+    source.dir = path.join(workspace, jobId);
+  }
+  private scheduleLibraryVersions(): void {
+    if (this.closed || this.state.paused || this.accepting || this.cleanupFlight || this.versionFlight || this.versionTasks.size) return;
+    const job = this.queue.jobs.find(item => {
+      const source = this.state.descriptions[item.id];
+      if (!source?.versionCandidate || !["completed", "unverified"].includes(item.status)) return false;
+      const phase = source.versionReplacement?.phase;
+      const interrupted = !!phase && !["installed", "restored"].includes(phase);
+      return item.libraryVersion?.state === "checking" || (interrupted && !this.versionRecovered.has(item.id));
+    });
+    if (!job) return;
+    const controller = new AbortController();
+    this.versionTasks.set(job.id, controller);
+    this.versionRecovered.add(job.id);
+    const task = this.finishLibraryVersion(job, AbortSignal.any([this.shutdownSignal.signal, controller.signal])).finally(() => {
+      this.versionTasks.delete(job.id);
+      if (this.versionFlight === task) this.versionFlight = undefined;
+      if (!controller.signal.aborted) this.scheduleLibraryVersions();
+    });
+    this.versionFlight = task;
+    void this.track(task).catch(() => {});
+  }
+  private async candidateLibraryCopy(job: DownloadJob, source: Description, signal: AbortSignal): Promise<LibraryCopy> {
+    const record = this.state.recovery?.[job.id];
+    if (!record || job.status !== "completed" || job.verification !== "verified" || record.intent !== "run") throw new Error("The candidate was not verified.");
+    const root = await this.versionCandidateRoot(source, job.id);
+    const proof = await captureLibraryFile(root, job.destination, signal);
+    const published = record.finalization;
+    if (!published || published.phase !== "published" || published.verification !== "verified" ||
+        proof.dev !== published.dev || proof.ino !== published.ino || proof.length !== published.length || proof.sha256 !== published.sha256)
+      throw new Error("The verified candidate changed.");
+    return { path: job.destination, root, proof, managedJobId: job.id, identity: source.mediaIdentity };
+  }
+  private async finishLibraryVersion(job: DownloadJob, signal: AbortSignal): Promise<void> {
+    const source = this.state.descriptions[job.id], retained = source.versionCandidate!.original;
+    const retainedName = path.basename(retained.path);
+    try {
+      await this.queue.waitUntilInactive(job.id);
+      const phase = source.versionReplacement?.phase;
+      if (phase && ["restore-pending", "installed-held", "restore-publish-pending", "restored"].includes(phase)) {
+        await this.finishLibraryRestore(job, source, signal);
+        return;
+      }
+      const candidate = await this.candidateLibraryCopy(job, source, signal);
+      if (source.versionReplacement) {
+        await this.applyVersionUpgrade(job, source, candidate, signal);
+        return;
+      }
+      if (!await verifyLibraryFile(retained, signal)) throw new Error("The retained file changed.");
+      const refreshed = await this.api.getFile(source.file.id, signal);
+      if (refreshed.id !== source.file.id || refreshed.isFolder || refreshed.name !== source.file.name ||
+          refreshed.size !== source.file.size || (source.file.sha1 && refreshed.sha1 !== source.file.sha1) ||
+          (source.file.crc32 && refreshed.crc32 !== source.file.crc32) || (source.file.updatedAt && refreshed.updatedAt !== source.file.updatedAt))
+        throw new Error("The cloud source changed during comparison.");
+      const [current, incoming] = await Promise.all([probeLibraryVideo(retained.path, signal, this.options.ffprobePath),
+        probeLibraryVideo(candidate.path, signal, this.options.ffprobePath)]);
+      const context = { sameEdition: this.libraryIdentityMatches(retained.identity, candidate.identity),
+        suspectedUpscale: /\bupscal(?:e|ed|ing)\b/i.test(source.file.name) };
+      let result = compareLibraryVersions(current, incoming, context);
+      if (result.outcome === "review" && current && incoming) {
+        const hypothetical = compareLibraryVersions(current, incoming, { ...context, identicalVideo: true });
+        if (["better-audio", "worse-audio", "equivalent"].includes(hypothetical.reason)) {
+          const [oldHash, newHash] = await Promise.all([fingerprintLibraryVideo(retained.path, signal, this.options.ffmpegPath),
+            fingerprintLibraryVideo(candidate.path, signal, this.options.ffmpegPath)]);
+          result = compareLibraryVersions(current, incoming, { ...context, identicalVideo: !!oldHash && oldHash === newHash });
+        }
+      }
+      signal.throwIfAborted();
+      if (this.state.paused || !await verifyLibraryFile(retained, signal) || !await verifyLibraryFile(candidate, signal)) throw new Error("A file changed during version comparison.");
+      if (result.outcome === "existing") {
+        job.status = "skipped";
+        job.libraryVersion = { state: "kept-existing", reason: this.versionReason(result.reason), retainedName };
+        source.versionRetained = retained;
+        this.linkVersionCleanup(source, retained, result.reason === "equivalent" ? "tie" : "inferior");
+        await this.persist();
+        await this.discardComparisonCopy(source, candidate, signal);
+      } else if (result.outcome === "upgrade") {
+        if (retained.managedJobId) {
+          await this.applyVersionUpgrade(job, source, candidate, signal);
+          return;
+        }
+        if (!await checkLibraryPlayback(candidate.path, signal, this.options.ffmpegPath) || !await verifyLibraryFile(candidate, signal)) {
+          job.libraryVersion = { state: "needs-review", retainedName, reason: "The candidate could not be confirmed playable." };
+          await this.persist(); this.emit(); return;
+        }
+        job.libraryVersion = { state: "needs-review", reason: "A verified upgrade is ready. Approve replacement of the older library file.", retainedName, canReplace: true };
+      } else job.libraryVersion = { state: "needs-review", reason: this.versionReason(result.reason), retainedName };
+      await this.persist();
+      this.emit();
+    } catch {
+      if (signal.aborted || this.closed) return;
+      job.libraryVersion = { state: "needs-review", retainedName,
+        reason: source.versionReplacement ? "The replacement needs review. The recovery copies were retained." : "A verified comparison could not be completed.",
+        ...(source.versionReplacement ? { canReplace: !["restore-pending", "installed-held", "restore-publish-pending"].includes(source.versionReplacement.phase),
+          canRestore: ["restore-pending", "installed-held", "restore-publish-pending"].includes(source.versionReplacement.phase) } : {}) };
+      await this.persist().catch(() => {});
+      this.emit();
+    }
+  }
+  private async discardComparisonCopy(source: Description, candidate: LibraryCopy, signal: AbortSignal): Promise<void> {
+    if (!source.versionCandidate || source.versionCandidate.discarded || signal.aborted ||
+        !samePath(path.dirname(candidate.path), source.dir) || !await verifyLibraryFile(candidate, signal).catch(() => false)) return;
+    // This is the verified temporary candidate in the engine's private workspace.
+    await fs.unlink(candidate.path).then(() => { source.versionCandidate!.discarded = true; }, () => {});
+  }
+  private async applyVersionUpgrade(job: DownloadJob, source: Description, candidate: LibraryCopy, signal: AbortSignal): Promise<void> {
+    const original = source.versionCandidate!.original;
+    if (this.state.paused) throw new Error("Engine is paused.");
+    const workspace = await this.versionWorkspace(original.root, false);
+    if (!source.versionReplacement) {
+      if (!await checkLibraryPlayback(candidate.path, signal, this.options.ffmpegPath) || !await verifyLibraryFile(candidate, signal))
+        throw new Error("The candidate could not be confirmed playable.");
+      source.versionReplacement = planLibraryReplacement({ original, candidate, backupRoot: workspace, backupKey: pathIdentity(original.path) });
+      await this.persist();
+    }
+    const transaction = source.versionReplacement;
+    if (!samePath(transaction.original.path, original.path) || !samePath(transaction.original.root, original.root) ||
+        !samePath(transaction.candidate.path, candidate.path) || !samePath(transaction.backupRoot, workspace))
+      throw new Error("The saved replacement is outside authorized storage.");
+    await replaceLibraryCopy(transaction, async updated => {
+      source.versionReplacement = updated;
+      await this.persist();
+    }, signal);
+    source.versionReplacement = transaction;
+    job.libraryVersion = { state: "upgraded", retainedName: path.basename(original.path),
+      reason: "The verified upgrade is in the library. The previous version is available for restore.", canRestore: true };
+    await this.persist();
+    this.emit();
+    await this.updateUpgradeCompanions(job, source, transaction, signal);
+    await this.discardComparisonCopy(source, candidate, signal);
+    await this.persist();
+  }
+  private async updateUpgradeCompanions(job: DownloadJob, source: Description, transaction: LibraryReplacementIntent, signal: AbortSignal): Promise<void> {
+    const installed = transaction.installed, identity = source.mediaIdentity;
+    if (!source.media?.enabled || !installed || !identity) return;
+    const beforePublish = async () => {
+      signal.throwIfAborted();
+      if (this.state.paused || !await verifyLibraryFile(installed, signal)) throw new Error("The installed video changed.");
+    };
+    const plan = planMedia(installed.root, installed.path, identity);
+    try { if (samePath(plan.destination, installed.path)) await writeMediaNfo(installed.root, plan.nfo, beforePublish); }
+    catch { /* Preserve user-owned or shared NFO files. */ }
+    const apiKey = this.mediaProviders().openSubtitlesKey;
+    const subtitles = apiKey && source.media.languages.length ? await collectSubtitles({ videoPath: installed.path, root: installed.root,
+      originalName: source.file.name, identity, languages: source.media.languages, apiKey, fetcher: this.options.transport ?? fetch,
+      signal, beforePublish }).catch(() => undefined) : undefined;
+    if (!signal.aborted && !this.closed) {
+      job.media = { status: "ready", identity, ...(subtitles ? { subtitles } : {}) };
+      await this.persist(); this.emit();
+    }
+  }
+  private async finishLibraryRestore(job: DownloadJob, source: Description, signal: AbortSignal): Promise<void> {
+    const transaction = source.versionReplacement;
+    const original = source.versionCandidate?.original;
+    if (!transaction || !original || !samePath(original.path, transaction.original.path) ||
+        !samePath(transaction.backupRoot, await this.versionCandidateRoot(source, job.id))) throw new Error("The saved replacement is outside authorized storage.");
+    await restoreLibraryCopy(transaction, async updated => { source.versionReplacement = updated; await this.persist(); }, signal);
+    source.versionReplacement = transaction;
+    job.libraryVersion = { state: "restored", retainedName: path.basename(transaction.original.path), reason: "The previous playable version is back in the library." };
+    delete job.media;
+    await this.persist(); this.emit();
+  }
+  private async reviewLibraryVersion(value: unknown, action: unknown): Promise<void> {
+    if (typeof value !== "string") throw new Error("Invalid job.");
+    const job = this.queue.jobs.find(item => item.id === value), source = this.state.descriptions[value];
+    if (!job?.libraryVersion || !source) throw new Error("Review the library version before downloading again.");
+    if (action === "keep-cloud") {
+      const pending = source.versionCleanupKey && this.state.versionCleanups?.[source.versionCleanupKey];
+      if (!pending) throw new Error("No put.io removal is scheduled.");
+      source.versionRetainCloud = true;
+      const result = await this.versionCleanup.keep(pending);
+      if (result.state !== "canceled") throw new Error("Put.io removal is already in progress or completed.");
+      return;
+    }
+    if (this.state.paused) throw new Error("Engine is paused.");
+    if (action === "download" && job.libraryVersion.canDownload && !source.versionCandidate) {
+      const refreshed = await this.api.getFile(source.file.id, this.shutdownSignal.signal);
+      if (refreshed.id !== source.file.id || refreshed.isFolder) throw new Error("The cloud file changed.");
+      source.versionRetainCloud = true;
+      const next: Description = { ...source, file: refreshed, cleanup: false, versionProtection: false,
+        versionRetainCloud: true, media: undefined, mediaDestination: undefined, versionCleanupKey: undefined, staging: undefined };
+      const key = source.versionCleanupKey;
+      if (key && this.state.versionCleanups?.[key]) await this.versionCleanup.keep(this.state.versionCleanups[key]);
+      const previous = job.status;
+      job.status = "canceled";
+      try { await this.enqueue(next, undefined, true); }
+      catch (error) { job.status = previous; throw error; }
+      job.libraryVersion = { state: "overridden", reason: "A separate download was requested." };
+      await this.persist(); this.emit(); return;
+    }
+    if (action === "restore" && job.libraryVersion.canRestore && this.versionTasks.has(job.id)) await this.versionFlight?.catch(() => {});
+    if ((action === "replace" && job.libraryVersion.canReplace) || (action === "restore" && job.libraryVersion.canRestore))
+      await this.cleanupFlight?.catch(() => {});
+    if (!source.versionCandidate || this.state.paused || this.cleanupFlight || this.versionFlight || this.versionTasks.size) throw new Error("A library version check is in progress.");
+    const controller = new AbortController();
+    const signal = AbortSignal.any([this.shutdownSignal.signal, controller.signal]);
+    this.versionTasks.set(job.id, controller);
+    try {
+      if (action === "replace" && job.libraryVersion.canReplace) {
+        await this.applyVersionUpgrade(job, source, await this.candidateLibraryCopy(job, source, signal), signal);
+      } else if (action === "restore" && job.libraryVersion.canRestore && source.versionReplacement) {
+        await this.finishLibraryRestore(job, source, signal);
+      } else throw new Error("This library version action is unavailable.");
+    } finally { this.versionTasks.delete(job.id); this.scheduleLibraryVersions(); }
+  }
+
   private enqueue(d: Description, receipt?: { requestId: string; fingerprint: string }, explicit = false): Promise<string> {
     const operation = this.enqueueWrites.catch(() => {}).then(async () => {
       this.ensureOpen();
@@ -404,6 +931,9 @@ export class ApplicationEngine implements EngineClient {
       if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new Error("Download directory is outside its selected root.");
       d.root = await this.validateDirectory(originalRoot);
       d.dir = path.join(d.root, relative);
+      const proposed = randomUUID();
+      const version = await this.inspectLibraryVersion(d, proposed, receipt, explicit);
+      if (version !== undefined) return version;
       if (this.store.settings.stageDownloads) {
         const stage = this.roots.length ? this.stagingRoot : await this.validateDirectory(this.store.settings.stagingDirectory);
         if (!stage || !samePath(await fs.realpath(stage), stage)) throw new Error("Staging directory is not authorized.");
@@ -412,7 +942,7 @@ export class ApplicationEngine implements EngineClient {
         const stageStat = await fs.lstat(stage, { bigint: true });
         d.staging = { root: stage, rootDev: String(stageStat.dev), rootIno: String(stageStat.ino), namespace: `.putio-${this.state.id}`, maxBytes: this.store.settings.stagingMaxBytes, minimumFreeBytes: this.store.settings.stagingMinimumFreeBytes };
       }
-      if (d.media?.enabled && !d.zip && isMediaVideo(d.file.name)) {
+      if (d.media?.enabled && !d.versionCandidate && !d.zip && isMediaVideo(d.file.name)) {
         const existing = this.queue.findRequestedJob(d.file.id, path.join(d.dir, safeName(d.file.name)), "file", explicit);
         if (!explicit && existing) return existing.id;
         const token = this.mediaProviders().tmdbToken;
@@ -430,13 +960,15 @@ export class ApplicationEngine implements EngineClient {
       this.ensureOpen();
       this.queue.paused = true;
       this.accepting = true;
-      const proposed = randomUUID();
       this.state.descriptions[proposed] = d;
       try {
         const jobId = await this.queue.enqueue(d.file, d.dir, this.source(d), this.cleanup(d, proposed), d.root, proposed, { deleteAfterDownload: d.cleanup, deleteSourceFolders: d.deleteSourceFolders ?? false, speedLimitBytesPerSecond: d.speedLimitBytesPerSecond ?? 0, staging: d.staging, destination: d.mediaDestination }, d.root, explicit, d.zip ? "zip" : "file", () => explicit || !this.state.paused, this.sourceIdentity(d));
         if (this.closed) { if (jobId === proposed) this.queue.cancel([jobId]); delete this.state.descriptions[proposed]; throw new Error("Engine is closed."); }
         if (jobId !== proposed) delete this.state.descriptions[proposed];
-        else if (d.media?.enabled && isMediaVideo(d.file.name)) {
+        else if (d.versionCandidate) {
+          const job = this.queue.jobs.find(item => item.id === jobId)!;
+          job.libraryVersion = { state: "checking", reason: "A possible upgrade is being checked in protected storage.", retainedName: path.basename(d.versionCandidate.original.path) };
+        } else if (d.media?.enabled && isMediaVideo(d.file.name)) {
           const job = this.queue.jobs.find(item => item.id === jobId)!;
           job.media = d.mediaIdentity ? { status: "pending", identity: d.mediaIdentity } : { status: "needs-review", message: "Media identification needs review." };
         }
@@ -475,6 +1007,7 @@ export class ApplicationEngine implements EngineClient {
     if (this.closed || this.accepting) return;
     this.scheduleFolderCleanup();
     this.scheduleAutomaticMedia();
+    this.scheduleLibraryVersions();
     const states = this.queue.jobs.map(j => `${j.id}:${j.status}`).join("|");
     if (states !== this.jobStates) {
       this.jobStates = states;
@@ -615,7 +1148,7 @@ export class ApplicationEngine implements EngineClient {
     void work.finally(() => { if (this.folderDrain === work) this.folderDrain = undefined; if (!this.closed) this.scheduleAutomaticMedia(); if (this.folderDrainRequested) { this.folderDrainRequested = false; this.scheduleFolderCleanup(); } }).catch(() => {});
   }
   private emit() { this.revision++; const snapshot = this.snapshot(); for (const listener of this.listeners) { try { listener(structuredClone(snapshot)); } catch { /* subscriber is isolated */ } } }
-  private snapshot(): EngineSnapshot { const providers = this.mediaProviders(); return { mediaSupported: true, mediaProviders: { metadata: !!providers.tmdbToken, subtitles: !!providers.openSubtitlesKey }, fileMovesSupported: true, settings: { ...this.store.settings }, hasToken: !!this.store.token, secureStorageAvailable: this.options.credentials.available(), rules: structuredClone(this.store.rules), jobs: this.queue.jobs.map(job => { const copy = structuredClone(job); delete copy.cleanupPending; const source = this.state.descriptions[job.id]; copy.mediaEligible = !!source && !source.zip && isMediaVideo(source.file.name); const record = this.state.recovery?.[job.id]; if (!this.closed && job.status === "completed" && record?.intent === "run" && record.cleanup?.step === "folder" && ["not-started", "in-flight"].includes(record.cleanup.phase) && [...this.folderCandidates.values()].some(candidate => candidate.jobId === job.id)) copy.cleanupPending = true; return copy; }), scanStatus: this.scanStatus, stagingNotice: this.state.stagingNotice, engine: { id: this.state.id, label: this.options.label ?? "Local", protocolVersion: 2, epoch: this.epoch, revision: this.revision }, connection: { ...this.connection }, paused: this.state.paused, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, nextRuleRuns: Object.fromEntries(Object.entries(this.nextRuns).map(([key, value]) => [key, new Date(value).toISOString()])), roots: this.roots.map(({ id, label }) => ({ id, label })) }; }
+  private snapshot(): EngineSnapshot { const providers = this.mediaProviders(); return { mediaSupported: true, libraryVersionSupported: true, mediaProviders: { metadata: !!providers.tmdbToken, subtitles: !!providers.openSubtitlesKey }, fileMovesSupported: true, settings: { ...this.store.settings }, hasToken: !!this.store.token, secureStorageAvailable: this.options.credentials.available(), rules: structuredClone(this.store.rules), jobs: this.queue.jobs.map(job => { const copy = structuredClone(job); delete copy.cleanupPending; const source = this.state.descriptions[job.id]; copy.mediaEligible = !!source && !source.zip && !source.versionCandidate && !copy.libraryVersion && isMediaVideo(source.file.name); if (source?.versionReplacement?.phase === "installed" && source.versionReplacement.installed) copy.destination = source.versionReplacement.installed.path; if (source?.versionReplacement?.phase === "restored") copy.destination = source.versionReplacement.original.path; const cloud = source?.versionCleanupKey && this.state.versionCleanups?.[source.versionCleanupKey]; if (cloud && copy.libraryVersion) copy.libraryVersion.cleanup = this.versionCleanupDisplay(cloud); const record = this.state.recovery?.[job.id]; if (!this.closed && job.status === "completed" && record?.intent === "run" && record.cleanup?.step === "folder" && ["not-started", "in-flight"].includes(record.cleanup.phase) && [...this.folderCandidates.values()].some(candidate => candidate.jobId === job.id)) copy.cleanupPending = true; return copy; }), scanStatus: this.scanStatus, stagingNotice: this.state.stagingNotice, engine: { id: this.state.id, label: this.options.label ?? "Local", protocolVersion: 2, epoch: this.epoch, revision: this.revision }, connection: { ...this.connection }, paused: this.state.paused, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, nextRuleRuns: Object.fromEntries(Object.entries(this.nextRuns).map(([key, value]) => [key, new Date(value).toISOString()])), roots: this.roots.map(({ id, label }) => ({ id, label })) }; }
   async getSnapshot() { return this.snapshot(); }
   subscribe(listener: (snapshot: EngineSnapshot) => void, _onError?: (error: Error) => void) { this.listeners.add(listener); listener(this.snapshot()); return () => { this.listeners.delete(listener); }; }
   private now() { return (this.options.now ?? (() => new Date()))().getTime(); }
@@ -644,6 +1177,7 @@ export class ApplicationEngine implements EngineClient {
   async tickSchedules() {
     if (this.closed) return;
     const now = this.now();
+    this.scheduleVersionCleanup(now);
     const due = this.store.rules.filter(rule => (this.nextRuns[rule.id] ?? Infinity) <= now);
     if (!due.length) return;
     for (const rule of due) this.nextRuns[rule.id] = this.nextRun(rule, now);
@@ -658,10 +1192,18 @@ export class ApplicationEngine implements EngineClient {
   execute(command: EngineCommand, args: unknown[] = [], requestId?: string): Promise<unknown> {
     if (this.closed) return Promise.reject(new Error("Engine is closed."));
     if (!Array.isArray(args) || args.length > 3) return Promise.reject(new Error("Invalid command arguments."));
-    if (command === "pause") for (const controller of this.mediaControllers.values()) controller.abort();
+    const retainedFile = command === "downloadFile" && (args[1] as DownloadOptions | undefined)?.deleteAfterDownload === false ? args[0] :
+      command === "reviewLibraryVersion" && args[1] === "keep-cloud" && typeof args[0] === "string" ? this.state.descriptions[args[0]]?.file.id : undefined;
+    if (typeof retainedFile === "string" && Object.values(this.state.versionCleanups ?? {}).some(item => item.source.id === retainedFile))
+      this.versionCloudKeeps.add(retainedFile);
+    if (command === "pause") {
+      for (const controller of this.mediaControllers.values()) controller.abort();
+      for (const controller of this.versionTasks.values()) controller.abort();
+    }
     if (command === "cancelDownloads" && (args[0] === undefined || (Array.isArray(args[0]) && args[0].every(value => typeof value === "string")))) {
       const ids = args[0] as string[] | undefined;
       for (const [jobId, controller] of this.mediaControllers) if (!ids || ids.includes(jobId)) controller.abort();
+      for (const [jobId, controller] of this.versionTasks) if (!ids || ids.includes(jobId)) controller.abort();
     }
     if (command === "checkRules") return this.track(this.run(command, args, requestId));
     const operation = this.commands.catch(() => {}).then(() => this.run(command, args, requestId));
@@ -699,10 +1241,12 @@ export class ApplicationEngine implements EngineClient {
           const old = this.queue.jobs.find(j => j.id === a);
           if (!old || !this.state.descriptions[a]) throw new Error("Job cannot be retried.");
           d = structuredClone(this.state.descriptions[a]);
+          if (old.status === "skipped" || (old.libraryVersion?.state === "needs-review" && old.status === "completed") || (old.libraryVersion && !this.state.recovery?.[a]))
+            throw new Error("Review the library version before downloading again.");
           const jobId = a;
           const retry = this.enqueueWrites.catch(() => {}).then(async () => {
             this.ensureOpen();
-            const root = await this.validateDirectory(d.root);
+            const root = d.versionCandidate ? await this.versionCandidateRoot(d, jobId) : await this.validateDirectory(d.root);
             if (d.staging && this.state.stagingProbe) throw new Error("A previous staging check requires inspection.");
             await this.validateStagingDescription(d, this.state.recovery?.[jobId]);
             this.queue.paused = true;
@@ -749,22 +1293,25 @@ export class ApplicationEngine implements EngineClient {
           if (command === "downloadZip") file.name += ".zip";
           const dir = await this.validateDirectory(this.store.settings.downloadDirectory);
           const options = this.validateOptions(b);
-          d = { file, dir, root: dir, zip: command === "downloadZip", cleanup: options.deleteAfterDownload ?? this.store.settings.deleteAfterDownload, deleteSourceFolders: options.deleteSourceFolders ?? this.store.settings.deleteSourceFolders, folderCleanupKeep: options.deleteSourceFolders === false, folderCleanup: { ancestry: file.parentId && file.parentId !== "0" ? [file.parentId] : [], extensions: [], minSizeBytes: 0 }, speedLimitBytesPerSecond: options.speedLimitBytesPerSecond ?? this.store.settings.speedLimitBytesPerSecond };
+          d = { file, dir, root: dir, zip: command === "downloadZip", cleanup: options.deleteAfterDownload ?? this.store.settings.deleteAfterDownload, deleteSourceFolders: options.deleteSourceFolders ?? this.store.settings.deleteSourceFolders, folderCleanupKeep: options.deleteSourceFolders === false, folderCleanup: { ancestry: file.parentId && file.parentId !== "0" ? [file.parentId] : [], extensions: [], minSizeBytes: 0 }, speedLimitBytesPerSecond: options.speedLimitBytesPerSecond ?? this.store.settings.speedLimitBytesPerSecond, versionProtection: options.versionProtection, versionRetainCloud: options.deleteAfterDownload === false, versionCleanupManual: options.deleteAfterDownload === true ? "explicit" : "inherited" };
         }
         const jobId = await this.enqueue(d, requestId ? { requestId, fingerprint } : undefined, true);
         return { jobId };
       }
       case "cancelDownloads": if (a !== undefined && (!Array.isArray(a) || a.some(v => typeof v !== "string"))) throw new Error("Invalid jobs.");
         for (const job of this.queue.jobs) if ((a === undefined || (a as string[]).includes(job.id)) && (job.media?.status === "pending" || this.mediaFlights.has(job.id))) { const d = this.state.descriptions[job.id]; if (d) d.mediaCanceled = true; if (job.media?.status === "pending") job.media = { ...job.media, status: "needs-review", message: "Media cleanup was canceled." }; }
+        for (const job of this.queue.jobs) if ((a === undefined || (a as string[]).includes(job.id)) && job.libraryVersion?.state === "checking" && job.status === "completed")
+          job.libraryVersion = { ...job.libraryVersion, state: "needs-review", reason: "The version check was canceled. The existing copy was retained." };
         await this.queue.cancel(a as string[] | undefined); await this.persist(); return;
       case "pause": this.state.paused = true; this.queue.paused = true; await this.queue.pause(); await Promise.allSettled([...this.mediaTasks.values()]); this.emit(); return;
-      case "resume": this.state.paused = false; this.queue.resume(); try { await this.persist(); } catch (error) { this.state.paused = true; this.queue.paused = true; throw error; } this.resetTimer(); this.ensureOpen(); this.queue.pump(); await this.resumeMediaMoves(); this.scheduleAutomaticMedia(); this.emit(); return;
+      case "resume": this.state.paused = false; this.queue.resume(); try { await this.persist(); } catch (error) { this.state.paused = true; this.queue.paused = true; throw error; } this.resetTimer(); this.ensureOpen(); this.queue.pump(); await this.resumeMediaMoves(); this.scheduleAutomaticMedia(); this.scheduleLibraryVersions(); this.scheduleVersionCleanup(this.now()); this.emit(); return;
       case "checkRules": return this.checkRules();
       case "selectDownloadRoot": {
         const root = this.roots.find(r => r.id === a); if (!root || (b !== undefined && typeof b !== "string")) throw new Error("Invalid download root.");
         const rel = (b as string | undefined) ?? ""; if (path.isAbsolute(rel) || rel.split(/[\\/]/).some(part => part === "..")) throw new Error("Invalid relative directory.");
         const dir = await this.validateDirectory(path.resolve(root.path, rel)); this.ensureOpen(); this.store.settings.downloadDirectory = dir; await this.store.save(); this.emit(); return this.snapshot();
       }
+      case "reviewLibraryVersion": return this.reviewLibraryVersion(a, b);
       case "previewMedia": return this.previewMedia(a);
       case "applyMedia": return this.applyMedia(a, b, args[2]);
       case "retryMediaSubtitles": return this.retryMediaSubtitles(a, b);
@@ -826,15 +1373,16 @@ export class ApplicationEngine implements EngineClient {
     if (next.autoDownloadInterval !== previousSettings.autoDownloadInterval) { const now = this.now(); for (const rule of this.store.rules) if (!rule.schedule) this.nextRuns[rule.id] = this.nextRun(rule, now); }
     this.queue.pump(); this.emit(); return this.snapshot();
   }
-  private validateOptions(value: unknown): { deleteSourceFolders?: boolean; deleteAfterDownload?: boolean; speedLimitBytesPerSecond?: number } {
+  private validateOptions(value: unknown): DownloadOptions {
     if (value === undefined) return {};
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid download options.");
     const o = value as Record<string, unknown>;
-    if (Object.keys(o).some(key => !["deleteSourceFolders", "deleteAfterDownload", "speedLimitBytesPerSecond"].includes(key)) ||
+    if (Object.keys(o).some(key => !["deleteSourceFolders", "deleteAfterDownload", "speedLimitBytesPerSecond", "versionProtection"].includes(key)) ||
+        (o.versionProtection !== undefined && typeof o.versionProtection !== "boolean") ||
         (o.deleteAfterDownload !== undefined && typeof o.deleteAfterDownload !== "boolean") ||
         (o.deleteSourceFolders !== undefined && typeof o.deleteSourceFolders !== "boolean") ||
         (o.speedLimitBytesPerSecond !== undefined && (!Number.isSafeInteger(o.speedLimitBytesPerSecond) || Number(o.speedLimitBytesPerSecond) < 0))) throw new Error("Invalid download options.");
-    return o as { deleteSourceFolders?: boolean; deleteAfterDownload?: boolean; speedLimitBytesPerSecond?: number };
+    return o as DownloadOptions;
   }
   private async prepareRuleDirectory(value: unknown) {
     if (typeof value !== "string" || !value || path.isAbsolute(value)) throw new Error("Enter a relative folder name.");
@@ -857,7 +1405,9 @@ export class ApplicationEngine implements EngineClient {
     if (existingId !== undefined) { if (typeof existingId !== "string") throw new Error("Invalid rule."); index = this.store.rules.findIndex(rule => rule.id === existingId); if (index < 0) throw new Error("Rule not found."); }
     if (r.media !== undefined && !isMediaRule(r.media)) throw new Error("Invalid media rule.");
     const media = r.media === undefined && index >= 0 ? this.store.rules[index].media : r.media;
-    const rule: AutoDownloadRule = { ...(media ? { media: structuredClone(media) } : {}), id: index < 0 ? randomUUID() : existingId as string, folderId: id(r.folderId), folderName: name(r.folderName), downloadDirectory: await this.validateDirectory(r.downloadDirectory), extensions: [...r.extensions], minSizeBytes: r.minSizeBytes, keepFolderStructure: r.keepFolderStructure, ...options, ...(r.schedule ? { schedule: structuredClone(r.schedule) } : {}) };
+    if (r.versionProtection !== undefined && typeof r.versionProtection !== "boolean") throw new Error("Invalid rule.");
+    const versionProtection = r.versionProtection ?? this.store.rules[index]?.versionProtection;
+    const rule: AutoDownloadRule = { ...(versionProtection !== undefined ? { versionProtection } : {}), ...(media ? { media: structuredClone(media) } : {}), id: index < 0 ? randomUUID() : existingId as string, folderId: id(r.folderId), folderName: name(r.folderName), downloadDirectory: await this.validateDirectory(r.downloadDirectory), extensions: [...r.extensions], minSizeBytes: r.minSizeBytes, keepFolderStructure: r.keepFolderStructure, ...options, ...(r.schedule ? { schedule: structuredClone(r.schedule) } : {}) };
     this.ensureOpen(); const previous = [...this.store.rules];
     this.rulesGeneration++;
     if (index < 0) this.store.rules.push(rule); else this.store.rules[index] = rule;
