@@ -167,6 +167,7 @@ export class PutioApi {
     if (!Array.isArray(d.transfers)) throw new PutioRequestError("invalid-response", "put.io returned an invalid response.");
     return d.transfers.map((t: any) => ({
       id: String(t.id),
+      ...((typeof t.file_id === "string" || Number.isSafeInteger(t.file_id)) && /^[1-9]\d{0,19}$/.test(String(t.file_id)) ? { fileId: String(t.file_id) } : {}),
       name: String(t.name || ""),
       size: Number(t.size) || 0,
       peers:

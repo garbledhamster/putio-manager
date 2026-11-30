@@ -5,7 +5,7 @@ import { randomUUID, randomBytes, createCipheriv, createDecipheriv } from "node:
 import { app, BrowserWindow, dialog, ipcMain, safeStorage, shell, Tray, nativeImage, Menu, clipboard } from "electron";
 import { showCopyableDialog } from "./copy-dialog";
 import { DesktopAdapter, smokeDesktopAdapter, integrationStatus, setStartup, setMagnet, submitMagnet, MagnetQueue } from "./platform";
-import { startFixture } from "./smoke-fixture";
+import { mediaFixtureTransport, startFixture } from "./smoke-fixture";
 import { runUiScenario } from "./ui-scenario";
 import { createEngine, ApplicationEngine, EngineStartupFailure, QuiescentEngineOwner } from "../engine/engine";
 import { EngineClient, EngineCommand, EngineSnapshot } from "../engine/contracts";
@@ -210,7 +210,7 @@ async function switchEngine(next: "local" | "remote") {
   }
   try {
     if (next === "local") {
-      local = await createEngine({ stateDirectory: app.getPath("userData"), credentials, apiBase: fixtureBase, label: "Local" });
+      local = await createEngine({ stateDirectory: app.getPath("userData"), credentials, apiBase: fixtureBase, label: "Local", ...(smoke ? { transport: mediaFixtureTransport } : {}) });
       client = local;
       if (smoke) {
         const dir = path.join(smokeDir, "downloads"); mkdirSync(dir, { recursive: true }); local.allowDirectory(dir);
@@ -308,6 +308,22 @@ function bindHandlers() {
     await engine.execute("cancelAccountLink"); throw new Error("Account connection expired.");
   });
   for (const name of ["listFiles", "moveFile", "renameFile", "createFolder", "deleteFile", "downloadFile", "downloadZip", "cancelDownloads", "listTransfers", "addTransfer", "cancelTransfer", "addRule", "updateRule", "prepareRuleDirectory", "removeRule", "checkRules", "pause", "resume", "retryDownload"] as EngineCommand[]) bind(name, (...args) => command(name, args.filter((arg, index) => arg !== undefined || index < args.length - 1)));
+  for (const name of ["previewMedia", "applyMedia", "retryMediaSubtitles"] as const) bind(name, async (...args) => {
+    const context = captureTarget();
+    if (!(await context.engine.getSnapshot()).mediaSupported) throw new Error("Update the remote engine to edit media.");
+    assertTarget(context);
+    const result = await context.engine.execute(name, args);
+    assertTarget(context);
+    return result;
+  });
+  bind("saveMediaProviders", async (input: unknown) => {
+    if (!credentials.available()) throw new Error("Secure storage is unavailable for media credentials.");
+    if (mode !== "local") throw new Error("Configure media providers on the remote server.");
+    const context = captureTarget();
+    const result = await context.engine.execute("saveMediaProviders", [input]) as EngineSnapshot;
+    assertTarget(context);
+    return decorated(result);
+  });
   bind("saveSettings", async (patch: Partial<Settings> & {token?: string}) => {
     if (mode === "remote" && patch?.token) throw new Error("Use Connect with put.io to authorize the remote server.");
     const context = captureTarget();

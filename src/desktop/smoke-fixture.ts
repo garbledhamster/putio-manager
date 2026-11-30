@@ -1,4 +1,16 @@
 import { createServer, Server } from "node:http";
+
+export const mediaFixtureTransport: typeof fetch = async (input, init) => {
+  const address = new URL(input instanceof Request ? input.url : String(input));
+  if (address.hostname === "api.themoviedb.org") {
+    if (address.pathname === "/3/search/movie" && address.searchParams.get("query")?.toLowerCase() === "harbor signal")
+      return Response.json({ results: [{ id: 833900, title: "Harbor Signal", release_date: "2024-08-01" }] });
+    return Response.json({ results: [] });
+  }
+  if (address.protocol !== "http:" || address.hostname !== "127.0.0.1") throw new Error("Unexpected generated media fixture address.");
+  return fetch(input, init);
+};
+
 const recoveryAttempts = new Map<string, number>();
 let allowWaitingSuccess = false;
 const folderDeletes = new Map<string, number>();
@@ -112,6 +124,12 @@ export async function startFixture(): Promise<{
       case "/v2/files/2":
         send({ file });
         break;
+      case "/v2/files/15":
+        send({ file: { id: 15, parent_id: 0, name: "Harbor.Signal.2024.mkv", size: 4, file_type: "FILE", content_type: "video/x-matroska" } });
+        break;
+      case "/v2/files/15/url":
+        send({ url: root + "/unknown-blob" });
+        break;
       case "/v2/files/6":
         send({ file: { id: 6, parent_id: 0, name: "finalizing.bin", size: 4, file_type: "FILE", content_type: "application/octet-stream" } });
         break;
@@ -172,7 +190,7 @@ export async function startFixture(): Promise<{
       }
       case "/v2/transfers/list":
         send({
-          transfers: [{ id: 3, name: "Generated example transfer", status: "DOWNLOADING" }],
+          transfers: [{ id: 3, name: "Generated example transfer", status: "DOWNLOADING" }, { id: 16, file_id: 15, name: "Harbor Signal fixture", status: "COMPLETED" }],
         });
         break;
       case "/v2/zips/create":

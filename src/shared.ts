@@ -1,4 +1,5 @@
 import type { DesktopUpdateStatus } from "./desktop/update-types";
+import type { MediaEdit, MediaPreview, MediaProviderInput, MediaProviderReadiness, MediaResult, MediaRule } from "./media";
 export interface RemoteFile {
   id: string;
   parentId: string;
@@ -13,6 +14,7 @@ export interface RemoteFile {
 }
 export interface RemoteTransfer {
   id: string;
+  fileId?: string;
   name: string;
   size: number;
   peers: number;
@@ -38,6 +40,7 @@ export interface Settings {
 }
 export interface AutoDownloadRule {
   id: string;
+  media?: MediaRule;
   folderId: string;
   folderName: string;
   downloadDirectory: string;
@@ -51,6 +54,8 @@ export interface AutoDownloadRule {
 }
 export interface DownloadJob {
   id: string;
+  media?: MediaResult;
+  mediaEligible?: boolean;
   fileId: string;
   name: string;
   destination: string;
@@ -77,6 +82,8 @@ export interface DownloadJob {
 }
 export interface Snapshot {
   fileMovesSupported?: boolean;
+  mediaSupported?: boolean;
+  mediaProviders?: MediaProviderReadiness;
   settings: Settings;
   hasToken: boolean;
   secureStorageAvailable: boolean;
@@ -106,6 +113,10 @@ export interface PutioBridge {
   pause(): Promise<void>;
   resume(): Promise<void>;
   retryDownload(id: string): Promise<void>;
+  previewMedia(id: string): Promise<MediaPreview>;
+  applyMedia(id: string, token: string, edit: MediaEdit): Promise<MediaResult>;
+  retryMediaSubtitles(id: string, languages: string[]): Promise<MediaResult>;
+  saveMediaProviders(input: MediaProviderInput): Promise<Snapshot>;
   listFiles(parentId: string): Promise<RemoteFile[]>;
   moveFile(id: string, parentId: string): Promise<void>;
   renameFile(id: string, name: string): Promise<void>;

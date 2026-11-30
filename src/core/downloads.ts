@@ -10,7 +10,7 @@ export interface DownloadRuntime { now: () => number; random: () => number; dela
 export const downloadProcessInstance = randomUUID();
 export interface DownloadSource { url: string; file: RemoteFile; expectedBytes?: number; crc32?: string; sha1?: string; zipId?: string; zipContentsVerified?: boolean }
 export interface StagingDelivery { root: string; rootDev: string; rootIno: string; namespace: string; name: string; maxBytes: number; minimumFreeBytes: number; phase: "downloading-stage" | "stage-ready" | "copying" | "destination-prepared" | "published" | "stage-cleanup-pending"; owned?: import("./staged-delivery").ArtifactIdentity; stageAnchorRelease?: "pending" | "released"; destinationAnchorRelease?: "pending" | "released"; retiredDestinations?: { name: string; owned: import("./staged-delivery").ArtifactIdentity; release?: "pending" | "released" }[]; length?: number; sha256?: string; verification?: "verified" | "unverified"; zipContentsVerified?: boolean }
-export interface DownloadRecovery { delivery?: StagingDelivery; version: 1; intent: "run" | "paused" | "canceled"; kind: "file" | "zip"; partial: string; closeUncertainProcess?: string; retryCount?: number; retryAt?: string; owned?: import("./staged-delivery").ArtifactIdentity; source?: { id: string; kind: "file" | "zip"; expectedBytes?: number; crc32?: string; sha1?: string; updatedAt?: string; folderSize?: number; sourceIsFolder?: boolean; etag?: string; encoding?: string; zipId?: string }; finalization?: { phase: "prepared" | "published"; length: number; sha256: string; dev: string; ino: string; verification: "verified" | "unverified" }; cleanup?: { phase: "not-started" | "in-flight" | "succeeded" | "failed" | "unknown"; step: "file" | "folder" } }
+export interface DownloadRecovery { delivery?: StagingDelivery; version: 1; intent: "run" | "paused" | "canceled"; kind: "file" | "zip"; partial: string; closeUncertainProcess?: string; retryCount?: number; retryAt?: string; owned?: import("./staged-delivery").ArtifactIdentity; source?: { id: string; kind: "file" | "zip"; expectedBytes?: number; crc32?: string; sha1?: string; updatedAt?: string; folderSize?: number; sourceIsFolder?: boolean; etag?: string; encoding?: string; zipId?: string }; finalization?: { phase: "prepared" | "published"; length: number; sha256: string; dev: string; ino: string; verification: "verified" | "unverified" }; requestedDestination?: string; mediaRenamed?: boolean; mediaMove?: { from: string; to: string; phase: "prepared" | "published"; companions?: { from: string; to: string; dev: string; ino: string; length: number; sha256: string }[] }; cleanup?: { phase: "not-started" | "in-flight" | "succeeded" | "failed" | "unknown"; step: "file" | "folder" } }
 export async function recoverPublished(job: DownloadJob, root: string, recovery: DownloadRecovery, onUncertain?: import("./staged-delivery").OnUncertainClose, closeAdapter?: import("./staged-delivery").CloseAdapter): Promise<void> {
   const evidence = recovery.finalization;
   if (!evidence) return;
@@ -223,6 +223,12 @@ export class DownloadQueue {
     private globalRate: () => number = () => 0,
     private options: { runtime?: DownloadRuntime; stagingLimits?: () => { maxBytes: number; minimumFreeBytes: number }; stagedCloseAdapter?: import("./staged-delivery").CloseAdapter } = {},
   ) { this.runtime = options.runtime ?? { now: Date.now, random: Math.random, delay: (ms, signal) => delay(ms, undefined, { signal }) }; }
+  findRequestedJob(fileId: string, destination: string, kind: "file" | "zip", allowNewAfterCompletion = false): DownloadJob | undefined {
+    return this.jobs.find(job => job.fileId === fileId &&
+      samePath(this.recovery[job.id]?.requestedDestination ?? job.destination, destination) &&
+      (this.kinds.get(job.id) ?? "file") === kind &&
+      !(allowNewAfterCompletion && ["completed", "unverified", "canceled"].includes(job.status)));
+  }
   async enqueue(
     file: RemoteFile,
     dir: string,
@@ -230,7 +236,7 @@ export class DownloadQueue {
     cleanup?: () => Promise<void | boolean>,
     rootDirectory: string = dir,
     jobId?: string,
-    options: { deleteAfterDownload?: boolean; deleteSourceFolders?: boolean; speedLimitBytesPerSecond?: number; staging?: { root: string; rootDev?: string; rootIno?: string; namespace: string; maxBytes: number; minimumFreeBytes: number } } = {},
+    options: { deleteAfterDownload?: boolean; deleteSourceFolders?: boolean; speedLimitBytesPerSecond?: number; staging?: { root: string; rootDev?: string; rootIno?: string; namespace: string; maxBytes: number; minimumFreeBytes: number }; destination?: string } = {},
     trustedCanonicalRoot?: string,
     allowNewAfterCompletion = false,
     kind: "file" | "zip" = "file",
@@ -252,11 +258,12 @@ export class DownloadQueue {
     if (trustedCanonicalRoot !== undefined && !samePath(canonicalRoot, trustedCanonicalRoot)) throw new Error("Unsafe download root.");
     await ensureSafeDirectory(canonicalRoot, canonicalRoot);
     if (!shouldAccept()) return "";
-    const destination = path.join(canonicalRoot, relative, safeName(file.name));
-    const existingJob = this.jobs.find(
-      (j) => j.fileId === file.id && j.destination === destination && (this.kinds.get(j.id) ?? "file") === kind &&
-        !(allowNewAfterCompletion && ["completed", "unverified", "canceled"].includes(j.status)),
-    );
+    const requestedDestination = path.join(canonicalRoot, relative, safeName(file.name));
+    const destination = options.destination ?? requestedDestination;
+    const destinationRelative = path.relative(canonicalRoot, destination);
+    if (!destinationRelative || destinationRelative === ".." || destinationRelative.startsWith(`..${path.sep}`) || path.isAbsolute(destinationRelative)) throw new Error("Invalid media destination.");
+    safeName(path.basename(destination));
+    const existingJob = this.findRequestedJob(file.id, requestedDestination, kind, allowNewAfterCompletion);
     if (existingJob) return existingJob.id;
     const job: DownloadJob = {
       id: jobId ?? randomUUID(),
@@ -281,7 +288,7 @@ export class DownloadQueue {
     }
     if (!shouldAccept()) return "";
     this.jobs.push(job);
-    this.recovery[job.id] = { version: 1, intent: "run", kind, partial: `.putio-${randomUUID()}.download`, ...(staged ? { delivery: staged } : {}) };
+    this.recovery[job.id] = { requestedDestination, version: 1, intent: "run", kind, partial: `.putio-${randomUUID()}.download`, ...(staged ? { delivery: staged } : {}) };
     this.kinds.set(job.id, kind);
     this.sources.set(job.id, source);
     if (sourceIdentity) this.sourceIdentities.set(job.id, sourceIdentity);

@@ -60,7 +60,7 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
     while (true) {
       const bounds = window.getBounds();
       if (bounds.width === width && bounds.height === height) break;
-      if (Date.now() >= deadline) throw new Error(`UI smoke native resize timed out: stage=${fixtureStage}`);
+      if (Date.now() >= deadline) throw new Error(`UI smoke native resize timed out: stage=${fixtureStage}; requested=${width}x${height}; observed=${bounds.width}x${bounds.height}`);
       await new Promise<void>(resolve => setTimeout(resolve, 100));
     }
     const [contentWidth, contentHeight] = window.getContentSize();
@@ -174,6 +174,70 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
     "Boolean(window.putio && document.querySelector('#nav-settings') && document.querySelector('#setup-general'))",
     "startup state",
   );
+  const exerciseMediaEditor = async () => {
+    fixtureStage = "media-editor";
+    await evaluate("window.putio.downloadFile('15', {deleteAfterDownload:false})");
+    await waitFor(`window.putio.getState().then(s => s.jobs.some(j => j.fileId === '15' && j.status === 'completed' && j.verification === 'verified' && j.mediaEligible))`, "generated video verified");
+    const mediaJob = await evaluate<string>(`window.putio.getState().then(s => s.jobs.find(j => j.fileId === '15').id)`);
+    await click("#nav-transfers");
+    await click("#transfers-refresh");
+    await click('[data-transfer-id="16"]');
+    await click("#transfers-media");
+    await waitFor(`document.querySelector('#dialog')?.open && document.querySelector('#dialog-title')?.textContent === 'Edit media'`, "Transfer opens verified media editor");
+    if (!await evaluate<boolean>(`document.querySelector('#dialog-match') === null && document.querySelector('#dialog-media-match')?.value === 'keep' && document.querySelector('#dialog-fields')?.textContent.includes('Configure a metadata provider')`)) throw new Error("No-provider editor must offer review and a setup hint.");
+    await click("#dialog-cancel");
+    await waitFor(`!document.querySelector('#dialog')?.open && document.querySelector('[data-job-id="${mediaJob}"]')?.classList.contains('selected')`, "Transfer selects its verified Download");
+    await click("#downloads-edit-media");
+    await waitFor(`document.querySelector('#dialog')?.open && !!document.querySelector('#dialog-media-match')`, "Downloads media editor");
+    await evaluate(`(() => { const select = document.querySelector('#dialog-media-match'); select.value = 'rename'; select.dispatchEvent(new Event('change', {bubbles:true})); })()`);
+    await input("#dialog-media-filename", "Harbor Signal.mkv");
+    await click("#dialog-submit");
+    await waitFor(`window.putio.getState().then(s => s.jobs.some(j => j.id === ${JSON.stringify(mediaJob)} && j.destination.endsWith('Harbor Signal.mkv') && j.media?.status === 'ready'))`, "manual media rename saved");
+    fixtureStage = "scenario";
+  };
+  if (process.argv.includes("--media-only")) {
+    fixtureStage = "media-packaged-setup";
+    await click("#setup-general");
+    await click("#advanced-token summary");
+    await input("#settings-token", "fixture-token");
+    await click("#settings-save");
+    await waitFor("document.querySelector('#connection-status')?.textContent.includes('Connected')", "generated account");
+    await click("#nav-files");
+    await click("#files-refresh");
+    await click('[data-file-id="1"]');
+    await click("#files-rule");
+    await waitFor("document.querySelector('#dialog')?.open && !document.querySelector('#dialog-media-enabled')?.checked", "opt-in rule form");
+    await click("#dialog-media-enabled");
+    await click("#dialog-fields details summary");
+    await click("#dialog-media-languages-en");
+    await click("#dialog-media-languages-es");
+    await input("#dialog-extensions", "bin");
+    await click("#dialog-submit");
+    await click("#nav-rules");
+    await click("#rules-table tbody tr");
+    await click("#rules-edit");
+    await waitFor("document.querySelector('#dialog-media-enabled')?.checked && document.querySelector('#dialog-media-languages-en')?.checked && document.querySelector('#dialog-media-languages-es')?.checked", "saved rule languages in Auto Downloads");
+    await click("#dialog-cancel");
+    await waitFor("!document.querySelector('#dialog')?.open", "rule editor closed");
+    await exerciseMediaEditor();
+    await click("#nav-settings");
+    await click("#settings-tab-downloads");
+    await evaluate(`document.querySelector("#media-tmdb-token").closest("details").querySelector("summary").click()`);
+    await input("#media-tmdb-token", "fixture-media");
+    await click("#media-save-providers");
+    await waitFor("window.putio.getState().then(s => s.mediaProviders?.metadata)", "generated metadata credential ready");
+    await click("#nav-downloads");
+    const id = await evaluate<string>("window.putio.getState().then(s => s.jobs.find(j => j.fileId === '15').id)");
+    await click(`[data-job-id="${id}"]`);
+    await click("#downloads-edit-media");
+    await waitFor("document.querySelector('#dialog-media-match')?.value === '0' && document.querySelector('#dialog-fields')?.textContent.includes('TMDB movie 833900')", "matched preview and Jellyfin destination");
+    await click("#dialog-submit");
+    await waitFor("window.putio.getState().then(s => s.jobs.some(j => j.fileId === '15' && j.media?.identity?.tmdbId === 833900 && j.media?.status === 'ready'))", "confirmed media match");
+    const destination = await evaluate<string>("window.putio.getState().then(s => s.jobs.find(j => j.fileId === '15').destination)");
+    const nfo = await fs.readFile(destination.replace(/\.mkv$/, ".nfo"), "utf8");
+    if (!nfo.includes("<title>Harbor Signal</title>")) throw new Error("Generated movie NFO is missing the title.");
+    return;
+  }
   // Verify the file renderer exposes clipboard writing, then intercept all writes.
   const clipboardAvailable = await evaluate<boolean>("Boolean(navigator.clipboard && typeof navigator.clipboard.writeText === 'function')");
   if (!clipboardAvailable) throw new Error("Clipboard API is unavailable in the packaged renderer.");
@@ -448,11 +512,15 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
   window.setSize(892, 510);
   fixtureStage = "scenario";
   await click('[data-file-id="1"]');
-  await click("#nav-rules");
-  await checkLayout("Rules");
-  await capture("rules-default");
-  await click("#rules-add");
-  await waitFor("document.querySelector('#dialog')?.open", "rule dialog");
+  fixtureStage = "media-rule-create";
+  await click("#files-rule");
+  await waitFor("document.querySelector('#dialog')?.open", "Files rule dialog");
+  if (!await evaluate<boolean>(`!document.querySelector('#dialog-media-enabled')?.checked && document.querySelector('#dialog-media-languages-en')?.closest('details')?.hidden`)) throw new Error("New rules must default to media cleanup off.");
+  await click("#dialog-media-enabled");
+  await waitFor(`!document.querySelector('#dialog-media-languages-en')?.closest('details')?.hidden`, "media language controls revealed");
+  await evaluate(`document.querySelector('#dialog-media-languages-en').closest('details').querySelector('summary').click()`);
+  await click("#dialog-media-languages-en");
+  await click("#dialog-media-languages-es");
   const prefilled = await evaluate<boolean>(`document.querySelector('#dialog-directory').value === 'Demo downloads'`);
   if (!prefilled) throw new Error("Selected folder did not prefill the rule destination.");
   const dialogStable = await evaluate<boolean>(`(async () => { const field = document.querySelector('#dialog-directory'); field.focus(); await window.putio.saveSettings({}); return document.querySelector('#dialog').open && field.value === 'Demo downloads' && document.activeElement === field; })()`);
@@ -464,10 +532,11 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
   await input("#dialog-minimum", "0");
   await documentationCapture("05-automatic-rule", 1350);
   await click("#dialog-submit");
-  await waitFor(
-    "Boolean(document.querySelector('#rules-table tbody tr'))",
-    "saved rule",
-  );
+  await waitFor(`window.putio.getState().then(s => s.rules.some(r => r.folderId === '1' && r.media?.enabled && r.media.languages.join(',') === 'en,es'))`, "media rule saved from Files");
+  await click("#nav-rules");
+  await checkLayout("Rules");
+  await waitFor("Boolean(document.querySelector('#rules-table tbody tr'))", "saved rule");
+  await capture("rules-default");
   const rulesSnapshot = await evaluate<any>("window.putio.getState()");
   const pausedRulesSnapshot = structuredClone(rulesSnapshot); pausedRulesSnapshot.paused = true;
   window.webContents.send("state", pausedRulesSnapshot);
@@ -478,6 +547,8 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
   await waitFor("!document.querySelector('#rules-check')?.disabled", "resumed rules available");
   await click("#rules-table tbody tr");
   await click("#rules-edit");
+  fixtureStage = "media-rule-edit";
+  if (!await evaluate<boolean>(`document.querySelector('#dialog-media-enabled')?.checked && document.querySelector('#dialog-media-languages-en')?.checked && document.querySelector('#dialog-media-languages-es')?.checked`)) throw new Error("Saved media choices did not reopen in Auto Downloads.");
   const savedFolderOverride = await evaluate<boolean>(`document.querySelector('#dialog-folders').value === 'false'`);
   if (!savedFolderOverride) throw new Error("Rule folder cleanup override did not persist.");
   await input("#dialog-minimum", "300");
@@ -485,6 +556,8 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
   await input("#dialog-time", "09:30");
   await click("#dialog-submit");
   await waitFor("document.querySelector('#rules-table tbody tr')?.textContent.includes('Daily 09:30')", "edited schedule");
+  if (!await evaluate<boolean>(`window.putio.getState().then(s => s.rules.some(r => r.folderId === '1' && r.media?.enabled && r.media.languages.join(',') === 'en,es'))`)) throw new Error("Editing the rule lost the media choices.");
+  fixtureStage = "scenario";
   await click("#nav-transfers");
   await checkLayout("Transfers");
   await capture("transfers-default");
@@ -833,6 +906,7 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
     await new Promise(resolve => setTimeout(resolve, 1400));
     if (!await evaluate<boolean>(`window.putio.getState().then(s => s.jobs.filter(j => j.id === ${JSON.stringify(jobId)} && j.status === 'canceled').length === 1)`)) throw new Error("Canceled recovery revived or duplicated.");
   }
+  await exerciseMediaEditor();
   // Exercise the actual renderer -> preload -> IPC -> engine path before any job can start.
   const overrides = await evaluate<boolean>(`(async () => {
     await window.putio.pause();

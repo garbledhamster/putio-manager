@@ -1,6 +1,7 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { AutoDownloadRule, Settings } from "../shared";
+import { isMediaProviderInput, isMediaRule, MediaProviderInput } from "../media";
 export const defaultSettings: Settings = {
   downloadDirectory: "",
   stageDownloads: false,
@@ -31,6 +32,7 @@ export class SettingsStore {
   settings: Settings = { ...defaultSettings };
   rules: AutoDownloadRule[] = [];
   token = "";
+  mediaProviders: MediaProviderInput = {};
   constructor(
     private directory: string,
     private credentials: CredentialAdapter,
@@ -85,7 +87,7 @@ export class SettingsStore {
             (r.deleteSourceFolders !== undefined && typeof r.deleteSourceFolders !== "boolean") ||
             (r.deleteAfterDownload !== undefined && typeof r.deleteAfterDownload !== "boolean") ||
             (r.speedLimitBytesPerSecond !== undefined && (!Number.isSafeInteger(r.speedLimitBytesPerSecond) || r.speedLimitBytesPerSecond < 0)) ||
-            !validSchedule(r.schedule),
+            !validSchedule(r.schedule) || (r.media !== undefined && !isMediaRule(r.media)),
         )
       )
         throw new Error("Invalid saved rules.");
@@ -95,6 +97,12 @@ export class SettingsStore {
         this.token = this.credentials.decrypt(
           Buffer.from(data.token, "base64"),
         );
+      if (data.mediaProviders && this.credentials.available()) {
+        try {
+          const saved: unknown = JSON.parse(this.credentials.decrypt(Buffer.from(data.mediaProviders, "base64")));
+          if (isMediaProviderInput(saved)) this.mediaProviders = saved;
+        } catch { /* Provider settings can be reentered without blocking existing downloads. */ }
+      }
     } catch (error: any) {
       if (error.code !== "ENOENT")
         throw new Error("Could not read saved settings.");
@@ -110,6 +118,9 @@ export class SettingsStore {
     const data = {
       settings: this.settings,
       rules: this.rules,
+      mediaProviders: Object.values(this.mediaProviders).some(Boolean) && this.credentials.available()
+        ? this.credentials.encrypt(JSON.stringify(this.mediaProviders)).toString("base64")
+        : undefined,
       token:
         this.token && this.credentials.available()
           ? this.credentials.encrypt(this.token).toString("base64")

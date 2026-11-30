@@ -34,7 +34,7 @@ export type UserErrorCode =
   | "server-settings" | "action-unavailable" | "paused" | "interrupted" | "scan-failed"
   | "magnet-invalid" | "zip-required" | "folder-changed" | "startup-setting" | "folder-open"
   | "speed-value" | "minimum-size" | "schedule-time" | "rule-folder-choice" | "magnet-destination" | "move-refresh"
-  | "temporary-folder-changed";
+  | "temporary-folder-changed" | "media-stale" | "media-unavailable" | "media-input" | "media-update";
 
 // Read only known scalar fields. Never stringify an unknown object or inspect its contents.
 function diagnostic(error: unknown): { text: string; code: string; kind: string } {
@@ -55,6 +55,10 @@ function diagnostic(error: unknown): { text: string; code: string; kind: string 
 export function classifyUserError(error: unknown, context: UserMessageContext = {}): UserErrorCode {
   const { text: t, code, kind } = diagnostic(error);
   const c = { ...context.job, ...context };
+  if (/media preview is stale|media file changed|selected engine changed.*open/.test(t)) return "media-stale";
+  if (/media job is not available|media edit is paused|media sidecars need review|media file is not verified/.test(t)) return "media-unavailable";
+  if (/invalid media (edit|match|filename|providers)|invalid subtitle languages|choose a media match/.test(t)) return "media-input";
+  if (/update the remote engine to edit media/.test(t)) return "media-update";
   if (/concurrency must be between 1 and 20/.test(t)) return "parallel-range";
   if (/interval must be between 10 and 86400|interval must be a positive whole number of seconds/.test(t)) return "interval-range";
   if (/speed limit must be/.test(t)) return "speed-range";
@@ -132,6 +136,10 @@ export function presentUserError(error: unknown, context: UserMessageContext = {
   const verified = c.status === "completed" && c.verification === "verified";
   const complete = verified ? "The downloaded file passed verification." : "The app has not confirmed a complete, verified download.";
   const vocabulary: Record<UserErrorCode, [string, string, string]> = {
+    "media-stale": ["The media preview expired.", "The selected engine or the saved file changed.", "Open Edit media again."],
+    "media-unavailable": ["This download cannot be edited yet.", "Edit media needs a verified file and an available engine.", "Check the download status and resume the engine if paused."],
+    "media-input": ["Check the media settings.", "The selection, filename, or provider credential was rejected.", "Correct the setting and try again."],
+    "media-update": ["Media cleanup needs a newer server.", "The connected server does not provide Edit media.", "Update the Remote server."],
     "unknown": ["The action stopped.", "The app cannot identify a safe automatic solution.", `Check Settings and the download folder on ${host}. Contact support if the problem continues.`],
     "storage-full": ["The disk is full.", `The app cannot write more data on ${host}.`, `Free disk space on ${host}. ${repair}`],
     "storage-limit": ["There is not enough download space.", `The download needs more space or a higher storage limit on ${host}.`, `Check free space and storage limits in Settings on ${host}. ${repair}`],

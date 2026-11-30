@@ -462,6 +462,23 @@ Use your existing Jellyfin deployment's supported volume/library controls; adapt
 
 For deployment-specific library details, consult [Jellyfin's library documentation](https://jellyfin.org/docs/general/server/libraries/). If Manager and Jellyfin run on different machines, arrange your own authenticated storage share/mount; setting a desktop-looking path in the app does not transfer the download to another host automatically.
 
+### Clean up media for Jellyfin
+
+Open the row actions of a verified video in **Downloads** and choose **Edit media**. Review the suggested title and destination, choose a different result, enter a filename with the same extension, or keep the current name. **Transfers** offers the same editor when the completed transfer points to one verified download on the selected engine. Your saved video stays on that engine.
+
+For automatic delivery, open a rule and enable **Clean up media for Jellyfin**. A confirmed movie or episode uses the Jellyfin folder layout under that rule's destination. Files that need review follow the normal rule path, including **Keep folder structure** when enabled. Existing rules start with media cleanup off. Change a rule to update future downloads.
+
+Select the subtitle languages you want. Each language gets up to three distinct compatible existing SRT tracks when available. **Downloads** shows the number saved and offers a language retry if more tracks are available or a provider is down. You can leave languages empty to use naming and metadata alone. Jellyfin reads the NFO metadata and subtitles next to the video.
+
+**Provider setup on the download engine**
+
+- Local. Open **Settings → Downloads → Media cleanup providers**. Save your TMDB API Read Access Token and, if you want subtitles, your OpenSubtitles.com API key. Keep the desktop app's secure credential storage available. [TMDB API access](https://developer.themoviedb.org/docs/authentication-application) · [OpenSubtitles.com API](https://ai.opensubtitles.com/api-docs)
+- Remote. In the server's private JSON configuration, set `tmdbTokenFile` and optionally `openSubtitlesKeyFile` to absolute paths to regular files owned by the service user with owner-only permissions. Put one credential in each file. Restart the existing service and check readiness in **Settings → Downloads**. An unsupported older Remote server keeps ordinary downloads and needs an update for media cleanup.
+
+Test a small authorized title with source deletion disabled before enabling cleanup on a library rule. Scan it in Jellyfin and select the downloaded tracks in playback. If identification or a subtitle lookup fails, use the separate media status and retry from Downloads.
+
+The Movie Database logo by Travis Bell is used unchanged under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). [Logo source and attribution](https://commons.wikimedia.org/wiki/File:Tmdb.new.logo.svg)
+
 ## Update, back up and recover
 
 ### Desktop update

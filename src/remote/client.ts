@@ -14,15 +14,15 @@ export class RemoteEngine implements EngineClient {
     if (!/^[A-Za-z0-9_-]{43,256}$/.test(options.token)) throw new Error("Invalid client credential.");
     this.url = url.origin; this.token = options.token;
   }
-  private async request(path: string, init: RequestInit = {}): Promise<any> {
+  private async request(path: string, init: RequestInit = {}, timeout = 15000): Promise<any> {
     if (this.closed) throw new Error("Remote engine is closed.");
     try {
-      const res = await fetch(this.url + path, { ...init, headers: { authorization: `Bearer ${this.token}`, ...(init.headers || {}) }, signal: AbortSignal.timeout(15000) });
+      const res = await fetch(this.url + path, { ...init, headers: { authorization: `Bearer ${this.token}`, ...(init.headers || {}) }, signal: AbortSignal.timeout(timeout) });
       if (!res.ok) {
         if (res.status === 404) throw new RemoteRequestError("Remote engine version is incompatible. Update the remote server before using it.");
         let code = ""; try { const body: any = await res.json(); if (body && body.ok === false && typeof body.error?.code === "string") code = body.error.code; } catch { /* use generic error */ }
         if (code === "move_rejected") throw new RemoteRequestError("put.io could not move the item to this folder.");
-        const messages: Record<string, string> = { unauthorized: "Remote authorization failed.", conflict: "The remote engine cannot perform this action in its current state.", invalid_command: "The remote engine rejected the command or its settings.", invalid_request: "The remote engine rejected the request.", account_auth: "The server account needs authorization or validation.", provider_unavailable: "The server could not contact put.io or complete the request.", busy: "The remote engine is busy." };
+        const messages: Record<string, string> = { unauthorized: "Remote authorization failed.", conflict: "The remote engine cannot perform this action in its current state.", invalid_command: "The remote engine rejected the command or its settings.", invalid_request: "The remote engine rejected the request.", account_auth: "The server account needs authorization or validation.", provider_unavailable: "The server could not contact put.io or complete the request.", busy: "The remote engine is busy.", media_stale: "Media preview is stale; preview again.", media_unavailable: "Media job is not available for editing.", media_input: "Invalid media edit." };
         throw new RemoteRequestError(messages[code] || "Remote engine request failed.");
       }
       const value: any = await res.json();
@@ -34,7 +34,12 @@ export class RemoteEngine implements EngineClient {
     }
   }
   async getSnapshot() { const value = await this.request("/v2/state"); if (value?.engine?.protocolVersion !== 2) throw new Error("Remote engine version is incompatible. Update the remote server before using it."); if (!isSnapshot(value)) throw new Error("Invalid remote snapshot."); return value; }
-  async execute(command: EngineCommand, args: unknown[] = [], requestId?: string) { await this.getSnapshot(); return this.request("/v2/commands", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ command, args, requestId }) }); }
+  async execute(command: EngineCommand, args: unknown[] = [], requestId?: string) {
+    const snapshot = await this.getSnapshot();
+    const media = command === "previewMedia" || command === "applyMedia" || command === "retryMediaSubtitles";
+    if (media && !snapshot.mediaSupported) throw new Error("Update the remote engine to edit media.");
+    return this.request("/v2/commands", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ command, args, requestId }) }, media ? 90000 : 15000);
+  }
   subscribe(listener: (snapshot: EngineSnapshot) => void, onError?: (error: Error) => void) {
     const controller = new AbortController(); this.controllers.add(controller);
     let delay = 250;

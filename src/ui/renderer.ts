@@ -4,6 +4,7 @@ import { icon } from "./icons.js";
 import { makeParagraphsCopyable, setCopyableMessage } from "./copy-message.js";
 import { canCheckRules, requestRuleCheck } from "./rule-check.js";
 import { presentUserError } from "./user-messages.js";
+import type { MediaEdit } from "../media";
 import type { DesktopUpdateStatus, DesktopUpdateError } from "../desktop/update-types";
 
 type View = "files" | "downloads" | "transfers" | "rules" | "settings";
@@ -14,6 +15,9 @@ type Field = {
   type?: string;
   required?: boolean;
   options?: [string, string][];
+  choices?: [string, string][];
+  showWhen?: string;
+  details?: Record<string, string>;
 };
 const api = window.putio;
 const $ = <T extends HTMLElement>(id: string): T =>
@@ -97,6 +101,7 @@ function tool(
   b.disabled = disabled;
   const shortLabels: Record<string, string> = {
     "files-refresh": "Refresh", "files-rename": "Rename", "files-create": "New folder", "files-download": "Download", "files-zip": "Download ZIP", "files-delete": "Delete",
+    "downloads-edit-media": "Edit media", "transfers-media": label,
     "downloads-pause": state?.paused ? "Resume" : "Pause", "downloads-retry": "Retry", "downloads-cancel": "Cancel", "downloads-cancel-all": "Cancel all", "downloads-open": "Open folder",
     "transfers-refresh": "Refresh", "transfers-add": "Add transfer", "transfers-cancel": "Cancel", "rules-add": "Add rule", "files-rule": "Auto download", "rules-edit": "Edit", "rules-remove": "Remove", "rules-check": "Check now",
   };
@@ -231,6 +236,9 @@ function renderToolbar() {
     );
   }
   if (current === "downloads") {
+    const selected = state?.jobs.find(job => job.id === selectedJob);
+    if (state?.mediaSupported && selected?.mediaEligible && selected.status === "completed" && selected.verification === "verified")
+      actions.append(tool("downloads-edit-media", "Edit media", "rename", () => void editMedia()));
     actions.append(
       tool("downloads-pause", state?.paused ? "Resume downloads and scans" : "Pause downloads and scans", state?.paused ? "play" : "pause", () => void run(() => state?.paused ? api.resume() : api.pause()), state?.target?.status !== "connected"),
       tool("downloads-retry", "Retry selected download", "refresh", () => void run(() => api.retryDownload(selectedJob!), "Retry queued."), !state?.jobs.some(j => j.id === selectedJob && ["failed", "canceled", "interrupted", "needs-attention", "waiting"].includes(j.status.toLowerCase()))),
@@ -264,6 +272,10 @@ function renderToolbar() {
         !state?.settings.downloadDirectory,
       ),
     );
+  }
+  if (current === "transfers" && transfers.some(row => row.id === selectedTransfer && isDeliveredTransfer(row))) {
+    const linked = linkedDownload(transfers.find(row => row.id === selectedTransfer));
+    actions.append(tool("transfers-media", linked ? "Edit media" : "Open Downloads", linked ? "rename" : "downloads", openTransferDownload));
   }
   if (current === "transfers")
     actions.append(
@@ -500,7 +512,7 @@ const fileMenu: MenuGroup[] = [
 ];
 const downloadMenu: MenuGroup[] = [
   { name:"Recovery",image:"refresh",actions:[{id:"downloads-retry",label:"Retry download",image:"refresh"}] },
-  { name:"Manage",image:"rules",actions:[{id:"downloads-cancel",label:"Cancel download",image:"cancel"}] },
+  { name:"Manage",image:"rules",actions:[{id:"downloads-edit-media",label:"Edit media",image:"rename"},{id:"downloads-cancel",label:"Cancel download",image:"cancel"}] },
   { name:"Inspect",image:"document",actions:[{id:"downloads-open",label:"Open download folder",image:"open"}] },
 ];
 let contextMenu: HTMLElement | undefined;
@@ -928,6 +940,8 @@ const downloadSortValues: Array<(job: DownloadJob) => string | number> = [
 function renderDownloads() {
   title("Downloads");
   if (state?.paused) view.append(node("p", "Downloads and automatic scans are paused."));
+  if (state?.target?.mode === "remote" && state.target.status === "connected" && !state.mediaSupported)
+    view.append(node("p", "Update the Remote server to use Edit media."));
   const body = table(
     ["File", "Type", "Added", "Completed", "Status"],
     "downloads-table",
@@ -978,6 +992,7 @@ function renderDownloads() {
     status.append(primary);
     if (j.cleanupWarning) { const warning = node("div"); setCopyableMessage(warning, presentUserError(j.cleanupWarning, context).message); status.append(warning); }
     if (j.stagingWarning) { const warning = node("div"); setCopyableMessage(warning, presentUserError(j.stagingWarning, context).message); status.append(warning); }
+    appendMediaStatus(status, j);
     const showingCopy = j.deliveryPhase === "copying" && ["copying", "paused", "needs-attention", "interrupted"].includes(j.status);
     const progress = node("progress");
     progress.max = j.totalBytes || 1;
@@ -1004,6 +1019,117 @@ function renderDownloads() {
       "No downloads yet. Select a file in Files and choose Download.",
     );
 }
+const mediaLanguages = [
+  ["ar", "Arabic"], ["zh-cn", "Chinese (simplified)"], ["zh-tw", "Chinese (traditional)"],
+  ["cs", "Czech"], ["da", "Danish"], ["nl", "Dutch"], ["en", "English"],
+  ["fi", "Finnish"], ["fr", "French"], ["de", "German"], ["el", "Greek"],
+  ["he", "Hebrew"], ["hi", "Hindi"], ["hu", "Hungarian"], ["id", "Indonesian"],
+  ["it", "Italian"], ["ja", "Japanese"], ["ko", "Korean"], ["no", "Norwegian"],
+  ["pl", "Polish"], ["pt", "Portuguese"], ["pt-br", "Portuguese (Brazil)"],
+  ["ro", "Romanian"], ["ru", "Russian"], ["es", "Spanish"], ["es-la", "Spanish (Latin America)"],
+  ["sv", "Swedish"], ["th", "Thai"], ["tr", "Turkish"], ["uk", "Ukrainian"], ["vi", "Vietnamese"],
+] as const;
+function languageName(code: string): string {
+  return mediaLanguages.find(([language]) => language === code)?.[1] ?? code;
+}
+function splitLanguages(value: string | undefined): string[] {
+  return value ? value.split(",") : [];
+}
+function languageField(saved: string[] = [], showWhen?: string): Field {
+  const options: [string, string][] = mediaLanguages.map(([code, label]) => [code, label]);
+  for (const code of saved) if (!options.some(([known]) => code === known)) options.push([code, code]);
+  return { name: "media-languages", label: "Subtitle languages", value: saved.join(","), choices: options, showWhen };
+}
+async function editMedia(id = selectedJob) {
+  if (!id) return;
+  const generation = engineGeneration;
+  const job = state?.jobs.find(row => row.id === id);
+  if (!state?.mediaSupported || !job?.mediaEligible || job.status !== "completed" || job.verification !== "verified") return;
+  const host = state.target?.mode === "remote" ? "Remote server" : "Local computer";
+  await run(async () => {
+    showNotice("Looking up media…");
+    const preview = await api.previewMedia(id);
+    if (generation !== engineGeneration) return;
+    showNotice();
+    const options: [string, string][] = preview.candidates.map(({identity}, index) => [
+      String(index),
+      [identity.title, identity.year && `(${identity.year})`,
+        identity.kind === "episode" && `S${String(identity.season).padStart(2, "0")}E${String(identity.episode).padStart(2, "0")}`,
+        identity.episodeTitle].filter(Boolean).join(" "),
+    ]);
+    options.push(["keep", "Keep the current name"], ["rename", "Enter a filename"]);
+    const previousLanguages = Object.keys(job.media?.subtitles ?? {});
+    const fields: Field[] = [
+      { name: "media-match", label: "Proposed result", value: preview.recommended === undefined ? "keep" : String(preview.recommended),
+        options, details: Object.fromEntries(preview.candidates.map(({path, identity}, index) => [String(index), `${path}\nTMDB ${identity.kind === "episode" ? "series" : "movie"} ${identity.tmdbId}`])) },
+      { name: "media-filename", label: "New filename", value: preview.originalName, showWhen: "media-match=rename" },
+    ];
+    if (state?.mediaProviders?.subtitles || previousLanguages.length) fields.push(languageField(previousLanguages));
+    await ask("Edit media", fields, "Apply", async values => {
+      if (generation !== engineGeneration) throw new Error("The selected engine changed. Open Edit media again.");
+      const languages = splitLanguages(values["media-languages"]);
+      const decision = values["media-match"];
+      const edit: MediaEdit = decision === "rename"
+        ? { mode: "rename", filename: values["media-filename"], languages }
+        : decision === "keep" ? { mode: "keep", languages } : { mode: "match", candidate: Number(decision), languages };
+      const result = await api.applyMedia(id, preview.token, edit);
+      if (generation !== engineGeneration) return;
+      state = await api.getState();
+      render();
+      showNotice(result.message || (result.status === "ready" ? "Media saved." : "Media updated."));
+    }, [`Current file on ${host}: ${preview.currentPath}`, preview.message ?? "",
+      state?.mediaProviders?.subtitles ? "" : "Configure OpenSubtitles on the download engine to collect subtitles."].filter(Boolean).join("\n"));
+  });
+}
+function isDeliveredTransfer(transfer: RemoteTransfer): boolean {
+  return ["COMPLETED", "SEEDING"].includes(transfer.status.toUpperCase());
+}
+function linkedDownload(transfer: RemoteTransfer | undefined): DownloadJob | undefined {
+  if (!transfer?.fileId || !isDeliveredTransfer(transfer) || !state?.mediaSupported) return;
+  const matches = state.jobs.filter(job => job.fileId === transfer.fileId && job.status === "completed" && job.verification === "verified" && job.mediaEligible);
+  return matches.length === 1 ? matches[0] : undefined;
+}
+function openTransferDownload() {
+  const transfer = transfers.find(row => row.id === selectedTransfer);
+  if (!transfer || !isDeliveredTransfer(transfer)) return;
+  selectedJob = linkedDownload(transfer)?.id;
+  current = "downloads";
+  render();
+  if (selectedJob) void editMedia(selectedJob);
+  else showNotice("Select the completed video in Downloads to edit its media.");
+}
+async function retrySubtitles(id: string, language: string) {
+  const generation = engineGeneration;
+  await run(async () => {
+    await api.retryMediaSubtitles(id, [language]);
+    if (generation !== engineGeneration) return;
+    state = await api.getState();
+    render();
+  });
+}
+function appendMediaStatus(cell: HTMLElement, job: DownloadJob) {
+  if (!job.media) return;
+  const media = node("div");
+  media.className = "media-status";
+  const message = node("div");
+  message.setAttribute("role", "status");
+  const status = job.media.status === "pending" ? "Media pending" : job.media.status === "needs-review" ? "Media needs review" : "Media ready";
+  setCopyableMessage(message, job.media.message ? `${status} · ${job.media.message}` : status);
+  media.append(message);
+  for (const [language, result] of Object.entries(job.media.subtitles ?? {})) {
+    const line = node("div", `${languageName(language)} subtitles · ${result.saved} saved${result.message ? ` · ${result.message}` : ""}`);
+    if (result.status !== "complete" && state?.mediaSupported && job.media.identity) {
+      const retry = button(`Retry ${languageName(language)} subtitles`, `media-retry-${job.id}-${language}`, () => {
+        retry.disabled = true;
+        void retrySubtitles(job.id, language).finally(() => { retry.disabled = false; });
+      });
+      line.append(retry);
+    }
+    media.append(line);
+  }
+  cell.append(media);
+}
+
 function transferStatusText(value: string): string {
   const known: Record<string, string> = {
     COMPLETED: "Completed", DOWNLOADING: "Downloading", IN_QUEUE: "Queued", QUEUED: "Queued",
@@ -1253,6 +1379,46 @@ function renderDesktopUpdates(content: HTMLElement) {
   if (status && ["downloading", "verifying", "ready"].includes(status.phase)) controls.append(button("Cancel download", "updates-cancel", () => void requestDesktopUpdate("cancel")));
   content.append(controls);
 }
+function renderMediaSettings(parent: HTMLElement) {
+  const details = node("details"); details.className = "disclosure";
+  details.append(node("summary", "Media cleanup providers"));
+  if (!state?.mediaSupported) {
+    details.append(node("p", "Update the Remote server to use media cleanup."));
+    parent.append(details);
+    return;
+  }
+  const readiness = state.mediaProviders;
+  details.append(node("p", `TMDB metadata · ${readiness?.metadata ? "Credential saved" : "Setup needed"}`));
+  details.append(node("p", `OpenSubtitles · ${readiness?.subtitles ? "Credential saved" : "Setup needed"}`));
+  if (state.target?.mode === "remote") {
+    details.append(node("p", "Set tmdbTokenFile and openSubtitlesKeyFile in the Remote server configuration. Restart the server to load them."));
+  } else {
+    inputField(details, "TMDB API Read Access Token", "media-tmdb-token", "password", "");
+    inputField(details, "OpenSubtitles API key", "media-open-subtitles-key", "password", "");
+    const submit = button("Save provider credentials", "media-save-providers", () => {
+      const tmdb = $<HTMLInputElement>("media-tmdb-token");
+      const subtitle = $<HTMLInputElement>("media-open-subtitles-key");
+      const tmdbToken = tmdb.value.trim();
+      const openSubtitlesKey = subtitle.value.trim();
+      if (!tmdbToken && !openSubtitlesKey) { showNotice("Enter a provider credential.", true); return; }
+      const generation = engineGeneration;
+      submit.disabled = true;
+      void run(async () => {
+        const next = await api.saveMediaProviders({ ...(tmdbToken ? { tmdbToken } : {}), ...(openSubtitlesKey ? { openSubtitlesKey } : {}) });
+        if (generation !== engineGeneration) return;
+        tmdb.value = ""; subtitle.value = "";
+        state = next; render();
+      }, "Media credentials saved.").finally(() => { submit.disabled = false; });
+    });
+    details.append(node("p", "Leave a field blank to keep its saved credential."), submit);
+  }
+  const credits = node("div"); credits.className = "provider-credits"; credits.setAttribute("aria-label", "Provider credits");
+  const logo = node("img"); logo.src = "./assets/tmdb-logo.svg"; logo.alt = "The Movie Database";
+  credits.append(logo, node("p", "This product uses the TMDB API but is not endorsed or certified by TMDB."));
+  details.append(credits);
+  parent.append(details);
+}
+
 function renderSettings() {
   title("Settings");
   const layout = node("div");
@@ -1422,6 +1588,7 @@ function renderSettings() {
     content.append(deletion);
     inputField(content, "Delete source folders when only excluded files remain", "settings-delete-folders", "checkbox", s.deleteSourceFolders);
     const folderHelp = node("p", "Requires successful source-file deletion. Also deletes excluded files inside those folders. Watched folders are kept. For manual downloads, the source parent and its remaining files may be deleted."); folderHelp.className = "hint"; content.append(folderHelp);
+    renderMediaSettings(content);
     const speed = inputField(content, "Engine-wide download speed limit (KB/s; 0 = unlimited)", "settings-speed", "number", String((s.speedLimitBytesPerSecond ?? 0) / 1024)); speed.min = "0"; speed.step = "any";
     content.append(node("p", "Deletion defaults and inherited job limits are saved for new jobs. The current engine-wide speed limit also applies across concurrent downloads."));
 
@@ -1498,6 +1665,7 @@ function ask(
   fields: Field[],
   submitLabel = "OK",
   validate?: (values: Record<string, string>) => Promise<void>,
+  description?: string,
 ): Promise<Record<string, string> | null> {
   return new Promise((resolve) => {
     const dialog = $<HTMLDialogElement>("dialog"),
@@ -1507,7 +1675,39 @@ function ask(
     $("dialog-submit").textContent = submitLabel;
     setCopyableMessage($("dialog-error"), "");
     container.replaceChildren();
+    if (description) {
+      const hint = node("p", description); hint.className = "hint media-dialog-details"; container.append(hint);
+    }
+    const widgets = new Map<string, {
+      element: HTMLElement;
+      value: () => string;
+      input: HTMLElement;
+    }>();
+    const detailViews = new Map<string, HTMLElement>();
     for (const f of fields) {
+      if (f.choices) {
+        const details = node("details"); details.className = "disclosure";
+        const summary = node("summary");
+        const group = node("fieldset"); group.className = "media-languages";
+        group.append(node("legend", f.label));
+        const selected = new Set(splitLanguages(f.value));
+        const choices = f.choices.map(([value, label]) => {
+          const checkbox = inputField(group, label, `dialog-${f.name}-${value}`, "checkbox", selected.has(value));
+          checkbox.value = value;
+          return checkbox;
+        });
+        const value = () => choices.filter(input => input.checked).map(input => input.value).join(",");
+        const update = () => {
+          const count = splitLanguages(value()).length;
+          summary.textContent = `${f.label} · ${count} selected`;
+          for (const input of choices) input.disabled = count >= 10 && !input.checked;
+        };
+        group.addEventListener("change", update);
+        update();
+        details.append(summary, group); container.append(details);
+        widgets.set(f.name, { element: details, value, input: summary });
+        continue;
+      }
       let input: HTMLInputElement | HTMLSelectElement;
       if (f.options) {
         const label = node("label"); label.className = "field"; label.append(node("span", f.label));
@@ -1520,8 +1720,31 @@ function ask(
       input.name = f.name;
       input.required = !!f.required;
       if (input instanceof HTMLInputElement && f.type === "number") { input.min = "0"; input.step = "any"; }
-
+      widgets.set(f.name, { element: input.closest(".field") ?? input, value: () =>
+        input instanceof HTMLInputElement && input.type === "checkbox" ? String(input.checked) : input.value.trim(),
+        input });
+      if (f.details) {
+        const detail = node("p"); detail.className = "hint media-dialog-details";
+        detail.setAttribute("aria-live", "polite"); container.append(detail); detailViews.set(f.name, detail);
+      }
     }
+    const refreshFields = () => {
+      for (const f of fields) {
+        const widget = widgets.get(f.name)!;
+        if (f.showWhen) {
+          const [name, expected] = f.showWhen.split("=");
+          widget.element.hidden = widgets.get(name)?.value() !== expected;
+        }
+        const detail = detailViews.get(f.name);
+        if (detail) {
+          const value = f.details?.[widget.value()];
+          detail.textContent = value ? `New location: ${value}` : "";
+          detail.hidden = !value;
+        }
+      }
+    };
+    container.onchange = refreshFields;
+    refreshFields();
     if (fields.some(field => field.name === "deletion")) {
       const preview = node("p"); preview.id = "dialog-effective"; preview.className = "hint";
       const updatePreview = () => {
@@ -1542,35 +1765,39 @@ function ask(
       updatePreview(); container.append(preview);
     }
     const cancel = $<HTMLButtonElement>("dialog-cancel");
+    const submit = $<HTMLButtonElement>("dialog-submit");
+    let validating = false;
     const finish = (result: Record<string, string> | null) => {
       form.onsubmit = null;
       cancel.onclick = null;
       dialog.oncancel = null;
+      container.onchange = null;
       dialog.close();
       resolve(result);
     };
     cancel.onclick = () => finish(null);
     dialog.oncancel = (e) => {
       e.preventDefault();
-      finish(null);
+      if (!validating) finish(null);
     };
     form.onsubmit = async (e) => {
       e.preventDefault();
+      if (validating) return;
       const values: Record<string, string> = {};
       for (const f of fields) {
-        const input = $<HTMLInputElement | HTMLSelectElement>(`dialog-${f.name}`);
-        values[f.name] =
-          input instanceof HTMLInputElement && input.type === "checkbox"
-            ? String(input.checked)
-            : input.value.trim();
-        if (f.required && !values[f.name]) {
+        const widget = widgets.get(f.name)!;
+        values[f.name] = widget.element.hidden ? "" : widget.value();
+        if (f.required && !widget.element.hidden && !values[f.name]) {
           setCopyableMessage($("dialog-error"), `${f.label} is required.`);
-          input.focus();
+          widget.input.focus();
           return;
         }
       }
+      validating = true;
+      submit.disabled = true; cancel.disabled = true;
       try { if (validate) await validate(values); finish(values); }
       catch (error) { setCopyableMessage($("dialog-error"), presentUserError(error, { host: state?.target?.mode }).message); }
+      finally { validating = false; submit.disabled = false; cancel.disabled = false; }
     };
     dialog.showModal();
   });
@@ -1677,6 +1904,8 @@ async function editRule() {
 }
 async function ruleDialog(folder: { id: string; name: string }, existing?: AutoDownloadRule) {
   const schedule = existing?.schedule;
+  const generation = engineGeneration;
+  const mediaSupported = state?.mediaSupported === true;
   let prepared = existing?.downloadDirectory ?? "";
   const result = await ask(`${existing ? "Edit" : "Create"} auto download: ${folder.name}`, [
     { name: "directory", label: existing ? "Destination (existing path; enter a relative folder to change)" : `Folder beneath ${state!.target?.mode === "remote" ? "server" : "local"} download root`, value: existing?.downloadDirectory ?? folder.name, required: true },
@@ -1687,17 +1916,23 @@ async function ruleDialog(folder: { id: string; name: string }, existing?: AutoD
     { name: "seconds", label: "Interval seconds", type: "number", value: schedule?.kind === "interval" ? String(schedule.seconds) : "3600" },
     { name: "time", label: "Daily / weekly time", type: "time", value: schedule && schedule.kind !== "interval" ? schedule.time : "09:00" },
     { name: "day", label: "Weekly day", value: schedule?.kind === "weekly" ? String(schedule.day) : "1", options: ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"].map((day, index) => [String(index), day]) },
+    ...(mediaSupported ? [
+      { name: "media-enabled", label: "Clean up media for Jellyfin", type: "checkbox", value: String(existing?.media?.enabled ?? false) },
+      languageField(existing?.media?.languages, "media-enabled=true"),
+    ] : []),
     ...overrideFields(existing),
   ], existing ? "Save rule" : "Add rule", async values => {
+    if (generation !== engineGeneration) throw new Error("The selected engine changed. Open the rule again.");
     const minimum = Number(values.minimum); if (!Number.isFinite(minimum) || minimum < 0) throw new Error("Minimum size must be a non-negative number.");
     overrides(values);
     if (values.schedule === "interval" && (!Number.isInteger(Number(values.seconds)) || Number(values.seconds) < 1)) throw new Error("Interval must be a positive whole number of seconds.");
     if (["daily", "weekly"].includes(values.schedule) && !/^\d{2}:\d{2}$/.test(values.time)) throw new Error("Choose a valid schedule time.");
     if (!existing || values.directory !== existing.downloadDirectory) prepared = await api.prepareRuleDirectory(values.directory);
     const recurrence = values.schedule === "interval" ? { kind: "interval" as const, seconds: Number(values.seconds) } : values.schedule === "daily" ? { kind: "daily" as const, time: values.time } : values.schedule === "weekly" ? { kind: "weekly" as const, day: Number(values.day), time: values.time } : undefined;
-    const rule = { folderId: folder.id, folderName: folder.name, downloadDirectory: prepared, extensions: values.extensions.split(",").map(x => x.trim()).filter(Boolean), minSizeBytes: Math.round(minimum * 1048576), keepFolderStructure: values.structure === "true", schedule: recurrence, ...overrides(values) };
+    if (generation !== engineGeneration) throw new Error("The selected engine changed. Open the rule again.");
+    const rule = { ...(mediaSupported ? { media: { enabled: values["media-enabled"] === "true", languages: splitLanguages(values["media-languages"]) } } : {}), folderId: folder.id, folderName: folder.name, downloadDirectory: prepared, extensions: values.extensions.split(",").map(x => x.trim()).filter(Boolean), minSizeBytes: Math.round(minimum * 1048576), keepFolderStructure: values.structure === "true", schedule: recurrence, ...overrides(values) };
     if (existing) await api.updateRule(existing.id, rule); else await api.addRule(rule);
-  });
+  }, mediaSupported ? "Media cleanup puts verified matches in Jellyfin folders under this destination. Other files follow Keep folder structure. Select languages for existing subtitle downloads." : "Update the Remote server to use media cleanup.");
   if (result) await run(async () => { state = await api.getState(); render(); }, existing ? "Rule saved." : "Rule added.");
 }
 async function removeRule() {

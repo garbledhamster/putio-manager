@@ -2,6 +2,7 @@ import { interactiveSetup } from "./setup";
 import { lstatSync, readFileSync } from "node:fs";
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import path from "node:path";
+import { isMediaProviderInput, MediaProviderInput } from "../media";
 import { RemoteEngine } from "../remote/client";
 import { startRemoteServer } from "./server";
 import { createEngine, EngineStartupFailure, QuiescentEngineOwner } from "../engine/engine";
@@ -11,7 +12,7 @@ import { readSettingsInput } from "./cli-input";
 import { runServiceCommand } from "./service-cli";
 
 let failedStartupOwner: QuiescentEngineOwner | undefined;
-type Config = { host: string; port: number; stateDirectory: string; roots: {id:string;label:string;path:string}[]; clientTokenFile: string; credentialKeyFile: string; putioTokenFile?: string; label?: string; stagingDirectory?: string };
+type Config = { host: string; port: number; stateDirectory: string; roots: {id:string;label:string;path:string}[]; clientTokenFile: string; credentialKeyFile: string; putioTokenFile?: string; tmdbTokenFile?: string; openSubtitlesKeyFile?: string; label?: string; stagingDirectory?: string };
 function absolute(p: unknown): p is string { return typeof p === "string" && path.isAbsolute(p); }
 function regular(file: string, secret = false) {
   const st = lstatSync(file);
@@ -25,6 +26,17 @@ function readConfig(file: string): Config {
   return c;
 }
 function readSecret(file: string): string { regular(file, true); return readFileSync(file, "utf8").trim(); }
+function readMediaProviders(config: Config): MediaProviderInput {
+  const result: MediaProviderInput = {};
+  for (const [key, file] of [["tmdbToken", config.tmdbTokenFile], ["openSubtitlesKey", config.openSubtitlesKeyFile]] as const) {
+    if (!absolute(file)) continue;
+    try {
+      const value = readSecret(file);
+      if (value && isMediaProviderInput({ [key]: value })) result[key] = value;
+    } catch { /* Optional credentials must not prevent the engine from starting. */ }
+  }
+  return result;
+}
 function credentialAdapter(keyFile: string): CredentialAdapter {
   const encoded = readSecret(keyFile);
   if (!/^[A-Za-z0-9_-]{43}$/.test(encoded)) throw new Error("Invalid credential key.");
@@ -71,7 +83,7 @@ async function main() {
   const c = readConfig(configFile); const clientToken = readSecret(c.clientTokenFile);
   if (command === "serve") {
     let engine: Awaited<ReturnType<typeof createEngine>>;
-    try { engine = await createEngine({ stateDirectory: c.stateDirectory, credentials: credentialAdapter(c.credentialKeyFile), label: c.label, roots: c.roots, stagingDirectory: c.stagingDirectory, token: c.putioTokenFile ? readSecret(c.putioTokenFile) : undefined }); }
+    try { engine = await createEngine({ stateDirectory: c.stateDirectory, credentials: credentialAdapter(c.credentialKeyFile), label: c.label, roots: c.roots, stagingDirectory: c.stagingDirectory, token: c.putioTokenFile ? readSecret(c.putioTokenFile) : undefined, mediaProviders: readMediaProviders(c) }); }
     catch (error) { if (error instanceof EngineStartupFailure) { failedStartupOwner = error.owner; process.once("exit", () => { if (failedStartupOwner) process.exitCode = 1; }); } throw error; }
     let server: Awaited<ReturnType<typeof startRemoteServer>>;
     try { server = await startRemoteServer(engine, { host: c.host, port: c.port, clientToken }); } catch (error) { await engine.close(); throw error; }

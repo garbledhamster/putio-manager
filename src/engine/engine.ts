@@ -10,6 +10,10 @@ import { AutoDownloadRule, DownloadJob, RemoteFile, Settings } from "../shared";
 import { EngineClient, EngineCommand, EngineSnapshot } from "./contracts";
 import { acquireStateLock } from "./state-lock";
 import { storageStatus } from "./storage";
+import { isMediaProviderInput, MediaEdit, MediaIdentity, MediaPreview, MediaProviderInput, MediaResult, MediaRule, isMediaRule, isMediaLanguage } from "../media";
+import { isMediaVideo, searchMedia, planMedia } from "../core/media-metadata";
+import { collectSubtitles } from "../core/media-subtitles";
+import { verifyMediaFile, writeMediaNfo, companionProof } from "../core/media-files";
 
 export interface QuiescentEngineOwner { close(): Promise<void> }
 export class EngineStartupFailure extends Error {
@@ -29,10 +33,11 @@ export interface EngineOptions {
   now?: () => Date;
   downloadRuntime?: DownloadRuntime;
   stagedCloseAdapter?: import("../core/staged-delivery").CloseAdapter;
+  mediaProviders?: MediaProviderInput;
 }
 type FolderCleanup = { ancestry: string[]; ruleId?: string; ruleRoot?: string; extensions: string[]; minSizeBytes: number };
 type StagingPolicy = { root: string; rootDev: string; rootIno: string; namespace: string; maxBytes: number; minimumFreeBytes: number };
-type Description = { staging?: StagingPolicy; file: RemoteFile; dir: string; root: string; zip: boolean; cleanup: boolean; deleteSourceFolders?: boolean; folderCleanupKeep?: boolean; folderCleanup?: FolderCleanup; speedLimitBytesPerSecond?: number };
+type Description = { mediaCanceled?: boolean; media?: MediaRule; mediaIdentity?: MediaIdentity; mediaDestination?: string; staging?: StagingPolicy; file: RemoteFile; dir: string; root: string; zip: boolean; cleanup: boolean; deleteSourceFolders?: boolean; folderCleanupKeep?: boolean; folderCleanup?: FolderCleanup; speedLimitBytesPerSecond?: number };
 type FolderCandidate = { jobId: string; folderId: string; description: Description };
 type Receipt = { fingerprint: string; jobId: string };
 type StagingProbe = { root: string; rootDev: string; rootIno: string; name: string; owned?: { dev: string; ino: string } };
@@ -76,6 +81,10 @@ export class ApplicationEngine implements EngineClient {
   private pending = new Set<Promise<unknown>>();
   private releaseLock?: () => Promise<void>;
   private closing?: Promise<void>;
+  private mediaPreviews = new Map<string, { jobId: string; proof: string; preview: MediaPreview }>();
+  private mediaFlights = new Set<string>();
+  private mediaControllers = new Map<string, AbortController>();
+  private mediaTasks = new Map<string, Promise<unknown>>();
   private linkGeneration = 0;
   private linkAbort?: AbortController;
   private connectionBeforeLink: EngineSnapshot["connection"] = { status: "disconnected" };
@@ -86,7 +95,7 @@ export class ApplicationEngine implements EngineClient {
     this.queue = new DownloadQueue(() => this.store.settings.parallelDownloads, () => { const changed = this.queueChanged(); void changed?.catch(() => {}); return changed; }, options.transport, () => this.persist(), () => this.store.settings.speedLimitBytesPerSecond, { runtime: options.downloadRuntime, stagingLimits: () => ({ maxBytes: this.store.settings.stagingMaxBytes, minimumFreeBytes: this.store.settings.stagingMinimumFreeBytes }), stagedCloseAdapter: options.stagedCloseAdapter });
     this.scanner = new RuleScanner(async (folder) => { const files = await this.api.listFiles(folder, this.shutdownSignal.signal); this.ensureOpen(); return files; }, async (file, dir, root, rule, ancestry) => {
       if (this.closed || this.state.paused) return;
-      await this.enqueue({ file, dir, root, zip: false, cleanup: rule.deleteAfterDownload ?? this.store.settings.deleteAfterDownload, deleteSourceFolders: rule.deleteSourceFolders ?? this.store.settings.deleteSourceFolders, folderCleanupKeep: rule.deleteSourceFolders === false, folderCleanup: { ancestry, ruleId: rule.id, ruleRoot: rule.folderId, extensions: [...rule.extensions], minSizeBytes: rule.minSizeBytes }, speedLimitBytesPerSecond: rule.speedLimitBytesPerSecond ?? this.store.settings.speedLimitBytesPerSecond });
+      await this.enqueue({ file, dir, root, zip: false, cleanup: rule.deleteAfterDownload ?? this.store.settings.deleteAfterDownload, deleteSourceFolders: rule.deleteSourceFolders ?? this.store.settings.deleteSourceFolders, folderCleanupKeep: rule.deleteSourceFolders === false, folderCleanup: { ancestry, ruleId: rule.id, ruleRoot: rule.folderId, extensions: [...rule.extensions], minSizeBytes: rule.minSizeBytes }, speedLimitBytesPerSecond: rule.speedLimitBytesPerSecond ?? this.store.settings.speedLimitBytesPerSecond, media: rule.media ? structuredClone(rule.media) : undefined });
     });
   }
   static async create(options: EngineOptions): Promise<ApplicationEngine> {
@@ -141,6 +150,7 @@ export class ApplicationEngine implements EngineClient {
     engine.queue.paused = true;
     const stagingProbeBlocked = !!engine.state.stagingProbe && !await engine.reconcileStagingProbe(false);
     const anchorReleases: { job: DownloadJob; recovery: DownloadRecovery }[] = [];
+    const pendingMediaMoves: { job: DownloadJob; description: Description; recovery: DownloadRecovery }[] = [];
     const stageReleases: { job: DownloadJob; recovery: DownloadRecovery }[] = [];
     for (const job of engine.state.jobs) {
       if (!job || typeof job.id !== "string" || typeof job.fileId !== "string" || typeof job.destination !== "string" || typeof job.status !== "string") throw new Error("Invalid saved job.");
@@ -158,12 +168,25 @@ export class ApplicationEngine implements EngineClient {
           const rel = path.relative(originalRoot, description.dir);
           if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) throw new Error();
           const expected = path.join(await fs.realpath(root), rel, safeName(description.file.name));
-          if (!samePath(expected, job.destination)) throw new Error();
+          const savedRecovery = engine.state.recovery?.[job.id];
+          if (!samePath(expected, savedRecovery?.requestedDestination ?? job.destination)) throw new Error();
+          if (!samePath(expected, job.destination)) {
+            const destinationRel = path.relative(root, job.destination);
+            if (!destinationRel || destinationRel === ".." || destinationRel.startsWith(`..${path.sep}`) || path.isAbsolute(destinationRel)) throw new Error();
+            if (!description.mediaDestination || !samePath(description.mediaDestination, job.destination)) throw new Error();
+          }
+          if (savedRecovery?.mediaMove) { job.status = "needs-attention"; job.error = "Media edit was interrupted; inspect its saved copies."; }
           description.root = root; description.dir = path.join(root, rel);
           valid = true;
         } catch { delete engine.state.descriptions[job.id]; }
       }
       const recovery = engine.state.recovery[job.id];
+      if (recovery?.mediaMove) { job.status = "needs-attention"; job.error = "Media edit was interrupted; inspect its saved copies."; job.speed = 0; engine.queue.jobs.push(job); if (valid && description) pendingMediaMoves.push({ job, description, recovery }); continue; }
+      if (valid && recovery?.mediaRenamed && recovery.delivery) {
+        try { await verifyMediaFile(description.root, job.destination, recovery); job.status = "completed"; job.error = undefined; }
+        catch { job.status = "needs-attention"; job.error = "Published media could not be verified."; }
+        engine.queue.jobs.push(job); continue;
+      }
       const releasePending = !!recovery?.delivery && (!!recovery.delivery.destinationAnchorRelease || !!recovery.delivery.retiredDestinations?.some(item => item.release) || (!!recovery.delivery.stageAnchorRelease && recovery.finalization?.phase !== "published"));
       if (recovery?.delivery && !releasePending) delete job.verification;
       const stagingBlockedByClose = !!recovery?.delivery && engine.queue.hasUncertainOpen();
@@ -220,6 +243,11 @@ export class ApplicationEngine implements EngineClient {
       for (const job of engine.queue.jobs) if (engine.state.recovery?.[job.id]?.delivery && !["completed", "unverified", "canceled"].includes(job.status)) { job.status = "needs-attention"; job.error = "A staging directory check requires inspection."; job.speed = 0; }
     }
     await engine.persist();
+    for (const { job, description, recovery } of pendingMediaMoves) {
+      if (engine.state.paused || recovery.intent !== "run") continue;
+      try { await engine.finishMediaMove(job, description, recovery, description.root); job.status = "completed"; job.error = undefined; await engine.persist(); }
+      catch { job.status = "needs-attention"; job.error = "Media edit requires recovery review."; await engine.persist(); }
+    }
     for (const { job, recovery } of stageReleases) {
       if (anchorReleases.some(item => item.job.id === job.id)) continue;
       try { await releaseStageAnchor(recovery, () => engine.persist(), (_role, handle, settlement) => engine.queue.retainUncertain(job.id, handle, settlement), options.stagedCloseAdapter); job.stagingWarning = undefined; }
@@ -232,6 +260,7 @@ export class ApplicationEngine implements EngineClient {
     if (stagingConfigurationChanged) await engine.store.save();
     engine.queue.paused = engine.state.paused;
     engine.queue.pump();
+    engine.scheduleAutomaticMedia();
     engine.resetTimer();
     if (engine.store.token) {
       engine.connection = { status: "checking" };
@@ -383,15 +412,34 @@ export class ApplicationEngine implements EngineClient {
         const stageStat = await fs.lstat(stage, { bigint: true });
         d.staging = { root: stage, rootDev: String(stageStat.dev), rootIno: String(stageStat.ino), namespace: `.putio-${this.state.id}`, maxBytes: this.store.settings.stagingMaxBytes, minimumFreeBytes: this.store.settings.stagingMinimumFreeBytes };
       }
+      if (d.media?.enabled && !d.zip && isMediaVideo(d.file.name)) {
+        const existing = this.queue.findRequestedJob(d.file.id, path.join(d.dir, safeName(d.file.name)), "file", explicit);
+        if (!explicit && existing) return existing.id;
+        const token = this.mediaProviders().tmdbToken;
+        if (token) try {
+          const matches = await searchMedia(d.file.name, token, this.options.transport ?? fetch, AbortSignal.any([this.shutdownSignal.signal, AbortSignal.timeout(10000)]));
+          if (matches.recommended !== undefined && matches.identities[matches.recommended]) {
+            const identity = matches.identities[matches.recommended];
+            const plan = planMedia(d.root, d.file.name, identity);
+            await ensureSafeDirectory(d.root, path.dirname(plan.destination));
+            const occupied = await fs.lstat(plan.destination).then(() => true, (error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return false; throw error; });
+            if (!occupied) { d.mediaIdentity = identity; d.mediaDestination = plan.destination; }
+          }
+        } catch { /* Optional identification never blocks original delivery. */ }
+      }
       this.ensureOpen();
       this.queue.paused = true;
       this.accepting = true;
       const proposed = randomUUID();
       this.state.descriptions[proposed] = d;
       try {
-        const jobId = await this.queue.enqueue(d.file, d.dir, this.source(d), this.cleanup(d, proposed), d.root, proposed, { deleteAfterDownload: d.cleanup, deleteSourceFolders: d.deleteSourceFolders ?? false, speedLimitBytesPerSecond: d.speedLimitBytesPerSecond ?? 0, staging: d.staging }, d.root, explicit, d.zip ? "zip" : "file", () => explicit || !this.state.paused, this.sourceIdentity(d));
+        const jobId = await this.queue.enqueue(d.file, d.dir, this.source(d), this.cleanup(d, proposed), d.root, proposed, { deleteAfterDownload: d.cleanup, deleteSourceFolders: d.deleteSourceFolders ?? false, speedLimitBytesPerSecond: d.speedLimitBytesPerSecond ?? 0, staging: d.staging, destination: d.mediaDestination }, d.root, explicit, d.zip ? "zip" : "file", () => explicit || !this.state.paused, this.sourceIdentity(d));
         if (this.closed) { if (jobId === proposed) this.queue.cancel([jobId]); delete this.state.descriptions[proposed]; throw new Error("Engine is closed."); }
         if (jobId !== proposed) delete this.state.descriptions[proposed];
+        else if (d.media?.enabled && isMediaVideo(d.file.name)) {
+          const job = this.queue.jobs.find(item => item.id === jobId)!;
+          job.media = d.mediaIdentity ? { status: "pending", identity: d.mediaIdentity } : { status: "needs-review", message: "Media identification needs review." };
+        }
         if (receipt) this.state.receipts[receipt.requestId] = { fingerprint: receipt.fingerprint, jobId };
         try { await this.persist(); } catch (error) {
           if (jobId === proposed) this.queue.cancel([jobId]);
@@ -417,6 +465,7 @@ export class ApplicationEngine implements EngineClient {
   private queueChanged() {
     if (this.closed || this.accepting) return;
     this.scheduleFolderCleanup();
+    this.scheduleAutomaticMedia();
     const states = this.queue.jobs.map(j => `${j.id}:${j.status}`).join("|");
     if (states !== this.jobStates) {
       this.jobStates = states;
@@ -554,10 +603,10 @@ export class ApplicationEngine implements EngineClient {
     })().finally(() => this.releaseSettledFolderAnchors());
     this.folderDrain = work;
     this.track(work);
-    void work.finally(() => { if (this.folderDrain === work) this.folderDrain = undefined; if (this.folderDrainRequested) { this.folderDrainRequested = false; this.scheduleFolderCleanup(); } }).catch(() => {});
+    void work.finally(() => { if (this.folderDrain === work) this.folderDrain = undefined; if (!this.closed) this.scheduleAutomaticMedia(); if (this.folderDrainRequested) { this.folderDrainRequested = false; this.scheduleFolderCleanup(); } }).catch(() => {});
   }
   private emit() { this.revision++; const snapshot = this.snapshot(); for (const listener of this.listeners) { try { listener(structuredClone(snapshot)); } catch { /* subscriber is isolated */ } } }
-  private snapshot(): EngineSnapshot { return { fileMovesSupported: true, settings: { ...this.store.settings }, hasToken: !!this.store.token, secureStorageAvailable: this.options.credentials.available(), rules: structuredClone(this.store.rules), jobs: this.queue.jobs.map(job => { const copy = structuredClone(job); delete copy.cleanupPending; const record = this.state.recovery?.[job.id]; if (!this.closed && job.status === "completed" && record?.intent === "run" && record.cleanup?.step === "folder" && ["not-started", "in-flight"].includes(record.cleanup.phase) && [...this.folderCandidates.values()].some(candidate => candidate.jobId === job.id)) copy.cleanupPending = true; return copy; }), scanStatus: this.scanStatus, stagingNotice: this.state.stagingNotice, engine: { id: this.state.id, label: this.options.label ?? "Local", protocolVersion: 2, epoch: this.epoch, revision: this.revision }, connection: { ...this.connection }, paused: this.state.paused, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, nextRuleRuns: Object.fromEntries(Object.entries(this.nextRuns).map(([key, value]) => [key, new Date(value).toISOString()])), roots: this.roots.map(({ id, label }) => ({ id, label })) }; }
+  private snapshot(): EngineSnapshot { const providers = this.mediaProviders(); return { mediaSupported: true, mediaProviders: { metadata: !!providers.tmdbToken, subtitles: !!providers.openSubtitlesKey }, fileMovesSupported: true, settings: { ...this.store.settings }, hasToken: !!this.store.token, secureStorageAvailable: this.options.credentials.available(), rules: structuredClone(this.store.rules), jobs: this.queue.jobs.map(job => { const copy = structuredClone(job); delete copy.cleanupPending; const source = this.state.descriptions[job.id]; copy.mediaEligible = !!source && !source.zip && isMediaVideo(source.file.name); const record = this.state.recovery?.[job.id]; if (!this.closed && job.status === "completed" && record?.intent === "run" && record.cleanup?.step === "folder" && ["not-started", "in-flight"].includes(record.cleanup.phase) && [...this.folderCandidates.values()].some(candidate => candidate.jobId === job.id)) copy.cleanupPending = true; return copy; }), scanStatus: this.scanStatus, stagingNotice: this.state.stagingNotice, engine: { id: this.state.id, label: this.options.label ?? "Local", protocolVersion: 2, epoch: this.epoch, revision: this.revision }, connection: { ...this.connection }, paused: this.state.paused, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, nextRuleRuns: Object.fromEntries(Object.entries(this.nextRuns).map(([key, value]) => [key, new Date(value).toISOString()])), roots: this.roots.map(({ id, label }) => ({ id, label })) }; }
   async getSnapshot() { return this.snapshot(); }
   subscribe(listener: (snapshot: EngineSnapshot) => void, _onError?: (error: Error) => void) { this.listeners.add(listener); listener(this.snapshot()); return () => { this.listeners.delete(listener); }; }
   private now() { return (this.options.now ?? (() => new Date()))().getTime(); }
@@ -600,6 +649,11 @@ export class ApplicationEngine implements EngineClient {
   execute(command: EngineCommand, args: unknown[] = [], requestId?: string): Promise<unknown> {
     if (this.closed) return Promise.reject(new Error("Engine is closed."));
     if (!Array.isArray(args) || args.length > 3) return Promise.reject(new Error("Invalid command arguments."));
+    if (command === "pause") for (const controller of this.mediaControllers.values()) controller.abort();
+    if (command === "cancelDownloads" && (args[0] === undefined || (Array.isArray(args[0]) && args[0].every(value => typeof value === "string")))) {
+      const ids = args[0] as string[] | undefined;
+      for (const [jobId, controller] of this.mediaControllers) if (!ids || ids.includes(jobId)) controller.abort();
+    }
     if (command === "checkRules") return this.track(this.run(command, args, requestId));
     const operation = this.commands.catch(() => {}).then(() => this.run(command, args, requestId));
     this.commands = operation; return this.track(operation);
@@ -691,15 +745,21 @@ export class ApplicationEngine implements EngineClient {
         const jobId = await this.enqueue(d, requestId ? { requestId, fingerprint } : undefined, true);
         return { jobId };
       }
-      case "cancelDownloads": if (a !== undefined && (!Array.isArray(a) || a.some(v => typeof v !== "string"))) throw new Error("Invalid jobs."); await this.queue.cancel(a as string[] | undefined); await this.persist(); return;
-      case "pause": this.state.paused = true; this.queue.paused = true; await this.queue.pause(); this.emit(); return;
-      case "resume": this.state.paused = false; this.queue.resume(); try { await this.persist(); } catch (error) { this.state.paused = true; this.queue.paused = true; throw error; } this.resetTimer(); this.ensureOpen(); this.queue.pump(); this.emit(); return;
+      case "cancelDownloads": if (a !== undefined && (!Array.isArray(a) || a.some(v => typeof v !== "string"))) throw new Error("Invalid jobs.");
+        for (const job of this.queue.jobs) if ((a === undefined || (a as string[]).includes(job.id)) && (job.media?.status === "pending" || this.mediaFlights.has(job.id))) { const d = this.state.descriptions[job.id]; if (d) d.mediaCanceled = true; if (job.media?.status === "pending") job.media = { ...job.media, status: "needs-review", message: "Media cleanup was canceled." }; }
+        await this.queue.cancel(a as string[] | undefined); await this.persist(); return;
+      case "pause": this.state.paused = true; this.queue.paused = true; await this.queue.pause(); await Promise.allSettled([...this.mediaTasks.values()]); this.emit(); return;
+      case "resume": this.state.paused = false; this.queue.resume(); try { await this.persist(); } catch (error) { this.state.paused = true; this.queue.paused = true; throw error; } this.resetTimer(); this.ensureOpen(); this.queue.pump(); await this.resumeMediaMoves(); this.scheduleAutomaticMedia(); this.emit(); return;
       case "checkRules": return this.checkRules();
       case "selectDownloadRoot": {
         const root = this.roots.find(r => r.id === a); if (!root || (b !== undefined && typeof b !== "string")) throw new Error("Invalid download root.");
         const rel = (b as string | undefined) ?? ""; if (path.isAbsolute(rel) || rel.split(/[\\/]/).some(part => part === "..")) throw new Error("Invalid relative directory.");
         const dir = await this.validateDirectory(path.resolve(root.path, rel)); this.ensureOpen(); this.store.settings.downloadDirectory = dir; await this.store.save(); this.emit(); return this.snapshot();
       }
+      case "previewMedia": return this.previewMedia(a);
+      case "applyMedia": return this.applyMedia(a, b, args[2]);
+      case "retryMediaSubtitles": return this.retryMediaSubtitles(a, b);
+      case "saveMediaProviders": return this.saveMediaProviders(a);
       case "saveSettings": return this.saveSettings(a);
       case "prepareRuleDirectory": return this.prepareRuleDirectory(a);
       case "addRule": return this.addRule(a);
@@ -786,7 +846,9 @@ export class ApplicationEngine implements EngineClient {
     const options = this.validateOptions({ deleteSourceFolders: r.deleteSourceFolders, deleteAfterDownload: r.deleteAfterDownload, speedLimitBytesPerSecond: r.speedLimitBytesPerSecond });
     let index = -1;
     if (existingId !== undefined) { if (typeof existingId !== "string") throw new Error("Invalid rule."); index = this.store.rules.findIndex(rule => rule.id === existingId); if (index < 0) throw new Error("Rule not found."); }
-    const rule: AutoDownloadRule = { id: index < 0 ? randomUUID() : existingId as string, folderId: id(r.folderId), folderName: name(r.folderName), downloadDirectory: await this.validateDirectory(r.downloadDirectory), extensions: [...r.extensions], minSizeBytes: r.minSizeBytes, keepFolderStructure: r.keepFolderStructure, ...options, ...(r.schedule ? { schedule: structuredClone(r.schedule) } : {}) };
+    if (r.media !== undefined && !isMediaRule(r.media)) throw new Error("Invalid media rule.");
+    const media = r.media === undefined && index >= 0 ? this.store.rules[index].media : r.media;
+    const rule: AutoDownloadRule = { ...(media ? { media: structuredClone(media) } : {}), id: index < 0 ? randomUUID() : existingId as string, folderId: id(r.folderId), folderName: name(r.folderName), downloadDirectory: await this.validateDirectory(r.downloadDirectory), extensions: [...r.extensions], minSizeBytes: r.minSizeBytes, keepFolderStructure: r.keepFolderStructure, ...options, ...(r.schedule ? { schedule: structuredClone(r.schedule) } : {}) };
     this.ensureOpen(); const previous = [...this.store.rules];
     this.rulesGeneration++;
     if (index < 0) this.store.rules.push(rule); else this.store.rules[index] = rule;
@@ -794,6 +856,216 @@ export class ApplicationEngine implements EngineClient {
     if (index < 0 || JSON.stringify(previous[index].schedule) !== JSON.stringify(rule.schedule)) this.nextRuns[rule.id] = this.nextRun(rule, this.now());
     this.emit();
   }
+  private mediaProviders(): MediaProviderInput { return { ...this.store.mediaProviders, ...this.options.mediaProviders }; }
+  private languages(value: unknown): string[] {
+    if (!Array.isArray(value) || value.length > 10 || value.some(item => !isMediaLanguage(item)) || new Set(value).size !== value.length) throw new Error("Invalid subtitle languages.");
+    return [...value];
+  }
+  private async mediaJob(value: unknown) {
+    if (typeof value !== "string") throw new Error("Invalid media job.");
+    const job = this.queue.jobs.find(item => item.id === value), description = this.state.descriptions[value], record = this.state.recovery?.[value];
+    if (!job || !description || !record || job.status !== "completed" || record.intent !== "run" || this.state.paused || !isMediaVideo(description.file.name) || record.mediaMove || record.cleanup?.phase === "in-flight" || [...this.folderCandidates.values()].some(item => item.jobId === value)) throw new Error("Media job is not available for editing.");
+    await this.queue.waitUntilInactive(value);
+    if (job.status !== "completed" || this.state.paused || record.intent !== "run") throw new Error("Media job is not available for editing.");
+    const root = await this.validateDirectory(description.root);
+    const proof = await verifyMediaFile(root, job.destination, record);
+    return { job, description, record, root, proof };
+  }
+  private async previewMedia(value: unknown): Promise<MediaPreview> {
+    const { job, description, root, proof } = await this.mediaJob(value);
+    if (this.mediaFlights.has(job.id)) throw new Error("Media cleanup is already in progress.");
+    const provider = this.mediaProviders();
+    let matches: Awaited<ReturnType<typeof searchMedia>> = { identities: [] };
+    let lookupFailed = false;
+    if (provider.tmdbToken) try { matches = await searchMedia(description.file.name, provider.tmdbToken, this.options.transport ?? fetch, this.shutdownSignal.signal); } catch { lookupFailed = true; }
+    if (await verifyMediaFile(root, job.destination, this.state.recovery![job.id]) !== proof) throw new Error("Media file changed; preview again.");
+    const candidates: MediaPreview["candidates"] = [];
+    let recommended: number | undefined;
+    for (const [index, identity] of matches.identities.entries()) {
+      try {
+        const plan = planMedia(root, description.file.name, identity);
+        if (index === matches.recommended) recommended = candidates.length;
+        candidates.push({ identity, path: plan.destination });
+      } catch { /* An unsupported provider title must not block a manual filename. */ }
+    }
+    const message = !provider.tmdbToken ? "Configure a metadata provider to search for a match."
+      : lookupFailed ? "Metadata lookup failed. Check the provider settings or choose a filename."
+      : recommended === undefined ? "Check the match or choose a filename." : undefined;
+    const preview: MediaPreview = { token: randomUUID(), originalName: description.file.name, currentPath: job.destination, candidates, recommended, message };
+    for (const [token, active] of this.mediaPreviews) if (active.jobId === job.id) this.mediaPreviews.delete(token);
+    if (this.mediaPreviews.size >= 64) this.mediaPreviews.delete(this.mediaPreviews.keys().next().value!);
+    this.mediaPreviews.set(preview.token, { jobId: job.id, proof, preview });
+    return structuredClone(preview);
+  }
+  private async applyMedia(value: unknown, token: unknown, input: unknown): Promise<MediaResult> {
+    const { job, description, record, root, proof } = await this.mediaJob(value);
+    if (this.mediaFlights.has(job.id)) throw new Error("Media cleanup is already in progress.");
+    if (typeof token !== "string") throw new Error("Media preview is stale; preview again.");
+    const saved = this.mediaPreviews.get(token);
+    if (!saved || saved.jobId !== job.id || saved.proof !== proof || !samePath(saved.preview.currentPath, job.destination)) throw new Error("Media preview is stale; preview again.");
+    if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("Invalid media edit.");
+    const edit = input as MediaEdit;
+    const languages = this.languages(edit.languages);
+    const previousMedia = job.media;
+    let identity = previousMedia?.identity;
+    let destination = job.destination;
+    if (edit.mode === "match" || edit.mode === "keep") {
+      if (edit.mode === "match" || edit.candidate !== undefined) {
+        if (!Number.isInteger(edit.candidate) || !saved.preview.candidates[edit.candidate!]) throw new Error("Invalid media match.");
+        identity = saved.preview.candidates[edit.candidate!].identity;
+        if (edit.mode === "match") destination = saved.preview.candidates[edit.candidate!].path;
+      }
+    } else if (edit.mode === "rename") {
+      if (typeof edit.filename !== "string" || path.extname(edit.filename).toLowerCase() !== path.extname(job.destination).toLowerCase()) throw new Error("Invalid media filename.");
+      destination = path.join(path.dirname(job.destination), safeName(edit.filename));
+    } else throw new Error("Invalid media edit.");
+    if (!samePath(destination, job.destination)) {
+      if (record.delivery && (record.delivery.stageAnchorRelease !== "released" || record.delivery.destinationAnchorRelease !== "released" || record.delivery.retiredDestinations?.some(item => item.release !== "released"))) throw new Error("Media job recovery is still active.");
+      await ensureSafeDirectory(root, path.dirname(destination));
+      const oldBase = path.parse(job.destination).name, newBase = path.parse(destination).name;
+      const entries = await fs.readdir(path.dirname(job.destination));
+      const companions: NonNullable<NonNullable<DownloadRecovery["mediaMove"]>["companions"]> = [];
+      for (const entry of entries) {
+        if (!entry.startsWith(`${oldBase}.`)) continue;
+        const suffix = entry.slice(oldBase.length);
+        if (!/^\.(?:(?:[a-z]{2,3}(?:-[a-z0-9]{2,8})?)(?:\.(?:forced|sdh|cc|alternate [2-9]))*(?:\.os-\d+)?\.)?(?:srt|ass|ssa|vtt|sub|idx)$/i.test(suffix)) continue;
+        const from = path.join(path.dirname(job.destination), entry), to = path.join(path.dirname(destination), safeName(newBase + suffix));
+        companions.push({ from, to, ...await companionProof(root, from) });
+      }
+      record.requestedDestination ??= path.join(description.dir, safeName(description.file.name));
+      record.mediaMove = { from: job.destination, to: destination, phase: "prepared", companions }; await this.persist();
+      await this.finishMediaMove(job, description, record, root);
+    }
+    this.mediaPreviews.delete(token);
+    const previousSubtitles = previousMedia?.identity && identity && JSON.stringify(previousMedia.identity) === JSON.stringify(identity) ? previousMedia.subtitles : undefined;
+    job.media = { status: "ready", ...(identity ? { identity } : {}), ...(previousSubtitles ? { subtitles: previousSubtitles } : {}) };
+    if (identity) try {
+      const plan = planMedia(root, description.file.name, identity);
+      const items = samePath(plan.destination, destination) ? plan.nfo : edit.mode === "rename"
+        ? [{ path: path.join(path.dirname(destination), `${path.parse(destination).name}.nfo`), contents: plan.nfo.at(-1)!.contents }]
+        : [];
+      await writeMediaNfo(root, items, async () => { await verifyMediaFile(root, destination, record); });
+    } catch { job.media = { status: "needs-review", identity, message: "Metadata could not be saved without replacing an existing file." }; }
+    if (identity && languages.length) job.media.subtitles = { ...previousSubtitles, ...await this.collectMedia(job, description, identity, languages, root) };
+    await this.persist(); this.emit(); return structuredClone(job.media);
+  }
+  private async resumeMediaMoves() {
+    for (const job of this.queue.jobs) {
+      const record = this.state.recovery?.[job.id], description = this.state.descriptions[job.id];
+      if (!record?.mediaMove || !description || record.intent !== "run") continue;
+      try { const root = await this.validateDirectory(description.root); await this.finishMediaMove(job, description, record, root); job.status = "completed"; job.error = undefined; }
+      catch { job.status = "needs-attention"; job.error = "Media edit requires recovery review."; }
+      await this.persist();
+    }
+  }
+  private async finishMediaMove(job: DownloadJob, description: Description, record: DownloadRecovery, root: string): Promise<void> {
+    const move = record.mediaMove; if (!move) throw new Error("Media recovery is unavailable.");
+    if (this.state.paused || record.intent !== "run") throw new Error("Media edit is paused.");
+    if (record.delivery && (record.delivery.stageAnchorRelease !== "released" || record.delivery.destinationAnchorRelease !== "released" || record.delivery.retiredDestinations?.some(item => item.release !== "released"))) throw new Error("Media job recovery is still active.");
+    await ensureSafeDirectory(root, path.dirname(move.from), false); await ensureSafeDirectory(root, path.dirname(move.to));
+    const sourceBase = path.parse(move.from).name, targetBase = path.parse(move.to).name;
+    const seen = new Set<string>();
+    for (const item of move.companions ?? []) {
+      const filename = path.basename(item.from), suffix = filename.slice(sourceBase.length);
+      if (!filename.startsWith(`${sourceBase}.`) || !/^\.(?:(?:[a-z]{2,3}(?:-[a-z0-9]{2,8})?)(?:\.(?:forced|sdh|cc|alternate [2-9]))*(?:\.os-\d+)?\.)?(?:srt|ass|ssa|vtt|sub|idx)$/i.test(suffix) || !samePath(path.dirname(item.from), path.dirname(move.from)) || !samePath(item.to, path.join(path.dirname(move.to), targetBase + suffix)) || seen.has(pathIdentity(item.to))) throw new Error("Invalid media sidecar recovery.");
+      seen.add(pathIdentity(item.to));
+    }
+    if (!samePath(job.destination, move.from) && !samePath(job.destination, move.to)) throw new Error("Media recovery path changed.");
+    const sourceExists = await fs.lstat(move.from).then(() => true, (e: NodeJS.ErrnoException) => { if (e.code === "ENOENT") return false; throw e; });
+    if (sourceExists) await verifyMediaFile(root, move.from, record);
+    else if (move.phase !== "published" || !samePath(job.destination, move.to)) throw new Error("Media source is missing.");
+    if (sourceExists) try { await fs.link(move.from, move.to); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; }
+    await verifyMediaFile(root, move.to, record);
+    for (const item of move.companions ?? []) {
+      await ensureSafeDirectory(root, path.dirname(item.from), false); await ensureSafeDirectory(root, path.dirname(item.to));
+      const verify = async (file: string) => { const actual = await companionProof(root, file); if (actual.dev !== item.dev || actual.ino !== item.ino || actual.length !== item.length || actual.sha256 !== item.sha256) throw new Error("Media sidecar changed."); };
+      const exists = await fs.lstat(item.from).then(() => true, (e: NodeJS.ErrnoException) => { if (e.code === "ENOENT") return false; throw e; });
+      if (exists) { await verify(item.from); try { await fs.link(item.from, item.to); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; } }
+      else if (move.phase !== "published" || !samePath(job.destination, move.to)) throw new Error("Media sidecar is missing.");
+      await verify(item.to);
+    }
+    move.phase = "published"; await this.persist();
+    job.destination = move.to; description.mediaDestination = move.to; record.mediaRenamed = true; await this.persist();
+    if (this.state.paused || record.intent !== "run") throw new Error("Media edit is paused.");
+    for (const item of move.companions ?? []) {
+      const exists = await fs.lstat(item.from).then(() => true, (e: NodeJS.ErrnoException) => { if (e.code === "ENOENT") return false; throw e; });
+      if (exists) { const actual = await companionProof(root, item.from); if (actual.dev !== item.dev || actual.ino !== item.ino || actual.length !== item.length || actual.sha256 !== item.sha256) throw new Error("Media sidecar changed."); await fs.unlink(item.from); }
+    }
+    if (sourceExists) { await verifyMediaFile(root, move.from, record); await fs.unlink(move.from); }
+    delete record.mediaMove; await this.persist();
+  }
+  private async collectMedia(job: DownloadJob, description: Description, identity: MediaIdentity, languages: string[], root: string, existingController?: AbortController) {
+    const key = this.mediaProviders().openSubtitlesKey;
+    if (!key) return Object.fromEntries(languages.map(language => [language, { status: "unavailable" as const, saved: 0, message: "Configure a subtitle provider." }]));
+    const controller = existingController ?? new AbortController();
+    if (!existingController) this.mediaControllers.set(job.id, controller);
+    const signal = AbortSignal.any([this.shutdownSignal.signal, controller.signal]);
+    const record = this.state.recovery?.[job.id];
+    const currentPath = job.destination;
+    try {
+      if (!record) throw new Error("Media job is not available for editing.");
+      signal.throwIfAborted();
+      return await collectSubtitles({ videoPath: currentPath, root, originalName: description.file.name, identity, languages, apiKey: key, fetcher: this.options.transport ?? fetch, signal, beforePublish: async () => {
+        signal.throwIfAborted();
+        if (this.state.paused || record.intent !== "run" || !samePath(job.destination, currentPath)) throw new Error("Media file changed; preview again.");
+        await verifyMediaFile(root, currentPath, record);
+        signal.throwIfAborted();
+      } });
+    } catch (error) {
+      if (controller.signal.aborted || this.shutdownSignal.signal.aborted) throw new Error("Media cleanup was interrupted.");
+      if (error instanceof Error && error.message === "Media publication verification failed.") throw new Error("Media file changed; preview again.");
+      return Object.fromEntries(languages.map(language => [language, { status: "unavailable" as const, saved: 0, message: "Subtitle lookup failed." }]));
+    } finally { if (!existingController && this.mediaControllers.get(job.id) === controller) this.mediaControllers.delete(job.id); }
+  }
+  private async retryMediaSubtitles(value: unknown, requested: unknown): Promise<MediaResult> {
+    const { job, description, root } = await this.mediaJob(value); const languages = this.languages(requested);
+    if (this.mediaFlights.has(job.id)) throw new Error("Media cleanup is already in progress.");
+    if (!job.media?.identity) throw new Error("Choose a media match before searching for subtitles.");
+    delete description.mediaCanceled;
+    job.media.subtitles = { ...job.media.subtitles, ...await this.collectMedia(job, description, job.media.identity, languages, root) };
+    await this.persist(); this.emit(); return structuredClone(job.media);
+  }
+  private async saveMediaProviders(value: unknown): Promise<EngineSnapshot> {
+    if (this.roots.length) throw new Error("Configure media providers on the server.");
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid media providers.");
+    const input = value as Record<string, unknown>;
+    if (!isMediaProviderInput(input)) throw new Error("Invalid media providers.");
+    const previous = this.store.mediaProviders; this.store.mediaProviders = { ...previous, ...input } as MediaProviderInput;
+    try { await this.store.save(); } catch { this.store.mediaProviders = previous; throw new Error("Could not save media providers."); }
+    this.emit(); return this.snapshot();
+  }
+  private scheduleAutomaticMedia() {
+    for (const job of this.queue.jobs) {
+      const d = this.state.descriptions[job.id];
+      if (job.status !== "completed" || job.media?.status !== "pending" || !d?.mediaIdentity || d.mediaCanceled || this.mediaFlights.has(job.id) || this.state.paused || this.state.recovery?.[job.id]?.cleanup?.phase === "in-flight" || [...this.folderCandidates.values()].some(item => item.jobId === job.id)) continue;
+      this.mediaFlights.add(job.id);
+      const controller = new AbortController(); this.mediaControllers.set(job.id, controller);
+      const work = (async () => {
+        try {
+          const context = await this.mediaJob(job.id);
+          const plan = planMedia(context.root, d.file.name, d.mediaIdentity!);
+          if (this.state.paused || context.record.intent !== "run" || controller.signal.aborted) return;
+          await verifyMediaFile(context.root, job.destination, context.record);
+          if (controller.signal.aborted) return;
+          await writeMediaNfo(context.root, plan.nfo, async () => {
+            controller.signal.throwIfAborted();
+            if (this.state.paused || context.record.intent !== "run") throw new Error("Media cleanup was interrupted.");
+            await verifyMediaFile(context.root, job.destination, context.record);
+            controller.signal.throwIfAborted();
+          });
+          if (controller.signal.aborted || this.state.paused) return;
+          const subtitles = d.media?.languages.length ? await this.collectMedia(job, d, d.mediaIdentity!, d.media.languages, context.root, controller) : undefined;
+          if (controller.signal.aborted || this.state.paused) return;
+          job.media = { status: "ready", identity: d.mediaIdentity, ...(subtitles ? { subtitles } : {}) };
+        } catch { if (!controller.signal.aborted && !this.state.paused) job.media = { status: "needs-review", identity: d.mediaIdentity, message: "Media cleanup needs review." }; }
+        await this.persist(); this.emit();
+      })().finally(() => { this.mediaFlights.delete(job.id); if (this.mediaControllers.get(job.id) === controller) this.mediaControllers.delete(job.id); });
+      this.mediaTasks.set(job.id, work);
+      void work.finally(() => { if (this.mediaTasks.get(job.id) === work) this.mediaTasks.delete(job.id); }).catch(() => {});
+      this.track(work).catch(() => {});
+    }
+  }
+
   private async beginLink(): Promise<{ url: string; expiresAt: string }> {
     if (this.connection.status === "connecting") throw new Error("A connection is already in progress.");
     const generation = ++this.linkGeneration; this.linkAbort = new AbortController(); this.connectionBeforeLink = { ...this.connection }; this.connection = { status: "connecting" }; this.emit();

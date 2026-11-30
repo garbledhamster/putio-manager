@@ -181,3 +181,13 @@ th[aria-sort="descending"] .column-grip::after { content: "↓"; }
   .field-row select { max-width: 100%; }
   .settings-content, #notice, #scan-status { overflow-wrap: anywhere; }
 }
+
+.media-dialog-details { white-space: pre-line; overflow-wrap: anywhere; }
+.media-languages { display: grid; grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr)); gap: .25rem .75rem; margin-block: .5rem; }
+.media-languages .field { margin: 0; }
+.media-status { display: grid; gap: .25rem; margin-block: .4rem; }
+.media-status button { margin-inline-start: .5rem; }
+#dialog-fields [hidden] { display: none; }
+
+.provider-credits { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; margin-block: .75rem; }
+.provider-credits img { display: block; width: 3rem; height: auto; }
