@@ -34,7 +34,7 @@ export type UserErrorCode =
   | "server-settings" | "action-unavailable" | "paused" | "interrupted" | "scan-failed"
   | "magnet-invalid" | "zip-required" | "folder-changed" | "startup-setting" | "folder-open"
   | "speed-value" | "minimum-size" | "schedule-time" | "rule-folder-choice" | "magnet-destination" | "move-refresh"
-  | "temporary-folder-changed" | "media-stale" | "media-unavailable" | "media-input" | "media-update";
+  | "temporary-folder-changed" | "media-stale" | "media-unavailable" | "media-input" | "media-update" | "media-provider" | "media-recovery";
 
 // Read only known scalar fields. Never stringify an unknown object or inspect its contents.
 function diagnostic(error: unknown): { text: string; code: string; kind: string } {
@@ -57,8 +57,10 @@ export function classifyUserError(error: unknown, context: UserMessageContext = 
   const c = { ...context.job, ...context };
   if (/media preview is stale|media file changed|selected engine changed.*open/.test(t)) return "media-stale";
   if (/media job is not available|media edit is paused|media sidecars need review|media file is not verified/.test(t)) return "media-unavailable";
-  if (/invalid media (edit|match|filename|providers)|invalid subtitle languages|choose a media match/.test(t)) return "media-input";
+  if (/media (?:sidecar.*(?:changed|cannot be verified|missing)|edit (?:was interrupted|requires recovery)|cleanup was interrupted|job recovery is still active|recovery (?:is unavailable|path changed)|source is missing|publication verification failed)|invalid media sidecar recovery|subtitle lookup interrupted/.test(t)) return "media-recovery";
+  if (/invalid media (edit|match|filename|providers|name|identity|destination|rule|job)|invalid episode identity|invalid subtitle languages|choose a media match|^unsafe location$/.test(t)) return "media-input";
   if (/update the remote engine to edit media/.test(t)) return "media-update";
+  if (/metadata (lookup timed out|provider (request failed|response is too large|returned invalid data))|configure media providers on the server|could not save media providers|^(provider quota|provider unavailable|response too large|invalid response)$/.test(t)) return "media-provider";
   if (/concurrency must be between 1 and 20/.test(t)) return "parallel-range";
   if (/interval must be between 10 and 86400|interval must be a positive whole number of seconds/.test(t)) return "interval-range";
   if (/speed limit must be/.test(t)) return "speed-range";
@@ -78,7 +80,7 @@ export function classifyUserError(error: unknown, context: UserMessageContext = 
   }
   if (/could not be safely closed|could not safely close|close is unresolved|close.*uncertain|shutdown timed out/.test(t)) return "file-close-unconfirmed";
   if (/destination already exists/.test(t) || code === "EEXIST" && !/staging|partial|ownership/.test(t)) return "destination-exists";
-  if (/published destination could not be verified|staged destination could not be verified/.test(t)) return "destination-unverified";
+  if (/published destination could not be verified|staged destination could not be verified|published media could not be verified/.test(t)) return "destination-unverified";
   if (/destination copy did not verify|bytes.*(not match|not be verified)|staging content changed|reserved source length/.test(t)) return "content-mismatch";
   if (/previous download.*partial.*unavailable|owned staging artifact is missing|partial.*(missing|unavailable)/.test(t)) return "partial-missing";
   if (/anchor.*(cleanup|release|inspection)|staged copy could not be removed|canceled.*(safely removed|inspection)|staging check could not be safely removed/.test(t)) return "temporary-cleanup";
@@ -139,6 +141,8 @@ export function presentUserError(error: unknown, context: UserMessageContext = {
     "media-stale": ["The media preview expired.", "The selected engine or the saved file changed.", "Open Edit media again."],
     "media-unavailable": ["This download cannot be edited yet.", "Edit media needs a verified file and an available engine.", "Check the download status and resume the engine if paused."],
     "media-input": ["Check the media settings.", "The selection, filename, or provider credential was rejected.", "Correct the setting and try again."],
+    "media-provider": ["The media provider could not complete this request.", "Metadata and subtitle services are configured on the download engine.", "Check the provider settings or retry the lookup later."],
+    "media-recovery": ["Media cleanup needs a file check.", "The app could not confirm or finish a change to the video or a companion file.", "Inspect the saved result in Downloads before trying again."],
     "media-update": ["Media cleanup needs a newer server.", "The connected server does not provide Edit media.", "Update the Remote server."],
     "unknown": ["The action stopped.", "The app cannot identify a safe automatic solution.", `Check Settings and the download folder on ${host}. Contact support if the problem continues.`],
     "storage-full": ["The disk is full.", `The app cannot write more data on ${host}.`, `Free disk space on ${host}. ${repair}`],

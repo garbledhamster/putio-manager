@@ -1182,7 +1182,7 @@ async function loadTransfers() {
     const result = await api.listTransfers();
     if (generation !== engineGeneration) return;
     transfers = result;
-    selectedTransfer = undefined;
+    if (!result.some(transfer => transfer.id === selectedTransfer)) selectedTransfer = undefined;
     render();
     showNotice("");
   });
