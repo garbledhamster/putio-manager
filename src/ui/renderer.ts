@@ -1020,13 +1020,13 @@ function renderDownloads() {
     );
 }
 const mediaLanguages = [
-  ["ar", "Arabic"], ["zh-cn", "Chinese (simplified)"], ["zh-tw", "Chinese (traditional)"],
+  ["ar", "Arabic"], ["zh-ca", "Chinese (Cantonese)"], ["zh-cn", "Chinese (simplified)"], ["zh-tw", "Chinese (traditional)"],
   ["cs", "Czech"], ["da", "Danish"], ["nl", "Dutch"], ["en", "English"],
   ["fi", "Finnish"], ["fr", "French"], ["de", "German"], ["el", "Greek"],
   ["he", "Hebrew"], ["hi", "Hindi"], ["hu", "Hungarian"], ["id", "Indonesian"],
   ["it", "Italian"], ["ja", "Japanese"], ["ko", "Korean"], ["no", "Norwegian"],
-  ["pl", "Polish"], ["pt", "Portuguese"], ["pt-br", "Portuguese (Brazil)"],
-  ["ro", "Romanian"], ["ru", "Russian"], ["es", "Spanish"], ["es-la", "Spanish (Latin America)"],
+  ["pl", "Polish"], ["pt-pt", "Portuguese"], ["pt-br", "Portuguese (Brazil)"],
+  ["ro", "Romanian"], ["ru", "Russian"], ["es", "Spanish"],
   ["sv", "Swedish"], ["th", "Thai"], ["tr", "Turkish"], ["uk", "Ukrainian"], ["vi", "Vietnamese"],
 ] as const;
 function languageName(code: string): string {

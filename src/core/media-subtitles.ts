@@ -75,7 +75,12 @@ function matches(row: any, input: Input, language: string): Candidate[] {
   if (imdb != null && imdbNum && String(imdb).replace(/^tt/, "").replace(/^0+/, "") !== imdbNum) return [];
   if (tmdb == null && !(imdb != null && imdbNum)) return [];
   if (identity.kind === "movie" && identity.year && f.year != null && Number(f.year) !== identity.year) return [];
-  if (identity.kind === "episode" && (Number(f.season_number) !== identity.season || Number(f.episode_number) !== identity.episode)) return [];
+  if (identity.kind === "episode") {
+    if (Number(f.season_number) !== identity.season || Number(f.episode_number) !== identity.episode) return [];
+    const episodeId = Number(f.tmdb_id);
+    if (identity.episodeTmdbId && f.parent_tmdb_id != null && Number.isSafeInteger(episodeId) && episodeId > 0 &&
+        episodeId !== identity.episodeTmdbId) return [];
+  }
   const cut = (name: string) => (name.toLowerCase().match(/(?:director[. _-]*s?[. _-]*cut|extended|theatrical|unrated|remastered)/g) || []).map(x => x.replace(/[^a-z]/g, "")).sort().join(",");
   if (typeof a.release === "string" && cut(a.release) && cut(a.release) !== cut(input.originalName)) return [];
   const hash = a.moviehash_match === true;
@@ -129,10 +134,15 @@ export async function collectSubtitles(input: Input): Promise<Record<string, Sub
         hashes.add(digest(data)); if (match) { ids.add(Number(match[1])); saved++; }
       }
       if (saved >= 3) { results[language] = { status: "complete", saved }; continue; }
-      const params = new URLSearchParams({ languages: language, tmdb_id: String(input.identity.tmdbId), per_page: "100" });
-      if (input.identity.kind === "episode") { params.set("season_number", String(input.identity.season)); params.set("episode_number", String(input.identity.episode)); }
+      const providerLanguage = language.replace(/-[a-z]{2}$/, region => region.toUpperCase());
+      const params = new URLSearchParams({ languages: providerLanguage });
+      if (input.identity.kind === "episode") {
+        params.set("parent_tmdb_id", String(input.identity.tmdbId));
+        params.set("season_number", String(input.identity.season));
+        params.set("episode_number", String(input.identity.episode));
+      } else params.set("tmdb_id", String(input.identity.tmdbId));
       const searches: string[] = [];
-      if (hash) { const q = new URLSearchParams(params); q.set("moviehash", hash); searches.push(q.toString()); }
+      if (hash) { const q = new URLSearchParams(params); q.set("moviehash", hash); q.set("moviehash_match", "only"); searches.push(q.toString()); }
       searches.push(params.toString());
       const candidates: Candidate[] = []; let searchFailed = false;
       for (const query of searches) {

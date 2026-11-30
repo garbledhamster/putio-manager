@@ -34,3 +34,41 @@ test('three distinct tracks remain capped after restart and never replace existi
   assert.equal((await collectSubtitles(input)).en.saved,3);assert.deepEqual(await fs.readFile(companion),srt('owned'));const before=requests;assert.equal((await collectSubtitles(input)).en.status,'complete');assert.equal(requests,before);
  }finally{await fs.rm(root,{recursive:true,force:true});}
 });
+
+test('uses the provider’s parent-series search fields and exact regional language', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'subtitle-episode-query-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const videoPath = path.join(root, 'Harbor S01E02.mkv');
+  await fs.writeFile(videoPath, Buffer.alloc(131072));
+  const attempts = [];
+  const fetcher = async (value, init) => {
+    const url = new URL(value);
+    if (url.pathname.endsWith('/subtitles')) {
+      assert.equal(url.searchParams.get('parent_tmdb_id'), '42');
+      assert.equal(url.searchParams.get('tmdb_id'), null);
+      assert.equal(url.searchParams.get('season_number'), '1');
+      assert.equal(url.searchParams.get('episode_number'), '2');
+      assert.equal(url.searchParams.get('languages'), 'pt-BR');
+      if (url.searchParams.has('moviehash')) assert.equal(url.searchParams.get('moviehash_match'), 'only');
+      return Response.json({ data: [
+        item(7, { language: 'pt-BR', moviehash_match: true, feature_details: { parent_tmdb_id: 42, tmdb_id: 999, season_number: 1, episode_number: 2 } }),
+        item(8, { language: 'pt-BR', moviehash_match: true, feature_details: { parent_tmdb_id: 42, tmdb_id: 84, season_number: 1, episode_number: 2 } }),
+      ] });
+    }
+    if (url.pathname.endsWith('/download')) {
+      const payload = JSON.parse(init.body);
+      assert.deepEqual(payload, { file_id: 8 });
+      attempts.push(payload.file_id);
+      return Response.json({ link: 'https://dl.opensubtitles.com/8' });
+    }
+    return new Response(srt(8));
+  };
+  const result = await collectSubtitles({
+    videoPath, root, originalName: 'Harbor.S01E02.mkv', apiKey: 'fixture', fetcher,
+    identity: { kind: 'episode', title: 'Harbor', tmdbId: 42, episodeTmdbId: 84, season: 1, episode: 2 },
+    languages: ['pt-br'],
+  });
+  assert.deepEqual(attempts, [8]);
+  assert.equal(result['pt-br'].saved, 1);
+  assert.deepEqual(await fs.readFile(path.join(root, 'Harbor S01E02.pt-br.os-8.srt')), srt(8));
+});
