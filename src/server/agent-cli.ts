@@ -4,7 +4,7 @@ import { DownloadJob, Settings } from "../shared";
 import { classifyUserError, UserErrorCode, UserMessageContext } from "../messages/user-messages";
 
 /** This module never serializes an engine response directly. All output is built from allowlists. */
-const jobStatuses = ["queued", "downloading", "copying", "recovering", "finalizing", "cleaning", "restarting", "waiting", "paused", "interrupted", "failed", "needs-attention", "completed", "unverified", "canceled", "unknown"] as const;
+const jobStatuses = ["queued", "downloading", "copying", "recovering", "finalizing", "cleaning", "restarting", "waiting", "paused", "interrupted", "failed", "needs-attention", "completed", "unverified", "skipped", "canceled", "unknown"] as const;
 const phases = ["downloading", "copying", "verifying-destination", "unknown"] as const;
 const cleanupStatuses = ["not-started", "succeeded", "failed", "unknown", "not-required"] as const;
 const accountStatuses = ["disconnected", "checking", "connected", "connecting", "error", "unknown"] as const;
@@ -33,7 +33,7 @@ function cleanupEligible(job: DownloadJob): boolean {
   return validId(job.id) && ["completed", "unverified"].includes(job.status) && typeof job.stagingWarning === "string" && job.stagingWarning.length > 0;
 }
 function retryEligible(job: DownloadJob): boolean {
-  return validId(job.id) && (retryStatuses.has(job.status) || cleanupEligible(job));
+  return validId(job.id) && !job.libraryVersion?.canDownload && (retryStatuses.has(job.status) || cleanupEligible(job));
 }
 
 export function resolveJobRef(snapshot: EngineSnapshot, ref: string): DownloadJob | undefined {

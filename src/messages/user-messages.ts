@@ -34,6 +34,7 @@ export type UserErrorCode =
   | "server-settings" | "action-unavailable" | "paused" | "interrupted" | "scan-failed"
   | "magnet-invalid" | "zip-required" | "folder-changed" | "startup-setting" | "folder-open"
   | "speed-value" | "minimum-size" | "schedule-time" | "rule-folder-choice" | "magnet-destination" | "move-refresh"
+  | "library-review" | "library-busy" | "library-cloud-hold" | "library-update"
   | "temporary-folder-changed" | "media-stale" | "media-unavailable" | "media-input" | "media-update" | "media-provider" | "media-recovery";
 
 // Read only known scalar fields. Never stringify an unknown object or inspect its contents.
@@ -55,6 +56,11 @@ function diagnostic(error: unknown): { text: string; code: string; kind: string 
 export function classifyUserError(error: unknown, context: UserMessageContext = {}): UserErrorCode {
   const { text: t, code, kind } = diagnostic(error);
   const c = { ...context.job, ...context };
+  if (/^update the remote engine to manage library versions/.test(t)) return "library-update";
+  if (/^a library version check is in progress/.test(t)) return "library-busy";
+  if (/^(?:put\.io removal|no put\.io removal|the connected account changed|the cloud file changed)/.test(t)) return "library-cloud-hold";
+  if (/^insufficient replacement storage/.test(t)) return "storage-limit";
+  if (/^(?:unsafe library|library (?:file|original)|invalid (?:replacement|subtitle intent)|replacement |(?:moved|held|restored|installed|recovered) (?:file|subtitle|replacement|library)|ambiguous (?:media companion|subtitle)|unpaired subtitle|subtitle (?:is too large|backup|changed|move|intent)|unexpected subtitle|subtitles changed|protected version storage|saved version candidate|the (?:verified candidate|candidate was|candidate could|retained file|saved replacement|installed video)|a file changed during version comparison|review the library version|this library version action)/.test(t)) return "library-review";
   if (/media preview is stale|media file changed|selected engine changed.*open/.test(t)) return "media-stale";
   if (/media job is not available|media edit is paused|media sidecars need review|media file is not verified/.test(t)) return "media-unavailable";
   if (/media (?:sidecar.*(?:changed|cannot be verified|missing)|edit (?:was interrupted|requires recovery)|cleanup was interrupted|job recovery is still active|recovery (?:is unavailable|path changed)|source is missing|publication verification failed)|invalid media sidecar recovery|subtitle lookup interrupted/.test(t)) return "media-recovery";
@@ -139,6 +145,10 @@ export function presentUserError(error: unknown, context: UserMessageContext = {
   const verified = c.status === "completed" && c.verification === "verified";
   const complete = verified ? "The downloaded file passed verification." : "The app has not confirmed a complete, verified download.";
   const vocabulary: Record<UserErrorCode, [string, string, string]> = {
+    "library-review": ["The library version needs review.", "The app could not confirm or finish a safe change to the video or its companions.", "Open Downloads and review the version decision."],
+    "library-busy": ["The engine is checking library versions.", "A comparison or cleanup check is still running.", "Wait for the status in Downloads to update."],
+    "library-cloud-hold": ["Check the put.io removal status.", "The source or its account may have changed, or the removal may already be underway.", "Open Downloads and verify the exact item on put.io before taking another action."],
+    "library-update": ["Library version protection needs a newer server.", "The connected server does not support version protection.", "Update the Remote server."],
     "media-stale": ["The media preview expired.", "The selected engine or the saved file changed.", "Open Edit media again."],
     "media-unavailable": ["This download cannot be edited yet.", "Edit media needs a verified file and an available engine.", "Check the download status and resume the engine if paused."],
     "media-input": ["Check the media settings.", "The selection, filename, or provider credential was rejected.", "Correct the setting and try again."],

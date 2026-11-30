@@ -258,3 +258,13 @@ test('server connection guidance uses CLI service observation and conditional st
   assert.match(result.error.nextAction, /After a restart/); assert.match(result.error.nextAction, /saved-download checks/);
   assert.match(result.error.nextAction, /then run status/); assert.equal(result.error.nextAction.includes('Settings'), false);
 });
+
+test('skipped library copies are counted without exposing the library decision details', async () => {
+  const state = snapshot();
+  Object.assign(state.jobs[0], { status: 'skipped', bytesReceived: 0, libraryVersion: { state: 'already-downloaded', retainedName: secret, reason: privatePath } });
+  const { result } = await run(mock(state), ['downloads']);
+  assert.equal(result.value.jobs[0].status, 'skipped');
+  assert.equal(result.value.jobs[0].retryEligible, false);
+  assert.equal(result.value.jobs[0].deliveryVerified, false);
+  assert.equal(safeAnalytics(state).byStatus.skipped, 1);
+});
