@@ -8,7 +8,7 @@ const { verifyMediaFile, writeMediaNfo } = require('../dist/core/media-files');
 const { DownloadQueue } = require('../dist/core/downloads');
 
 test('media proof rejects changed content and occupied metadata is preserved', async t => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'media-proof-'));
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'media-proof-')));
   t.after(() => fs.rm(root, { recursive:true, force:true }));
   const file = path.join(root,'movie.mkv'); await fs.writeFile(file,'data');
   const stat = await fs.lstat(file,{bigint:true});
@@ -23,7 +23,7 @@ test('media proof rejects changed content and occupied metadata is preserved', a
 });
 
 test('repeat admission uses original requested path after media destination changes', async t => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(),'media-dedup-'));
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'media-dedup-')));
   t.after(() => fs.rm(root,{recursive:true,force:true}));
   const q = new DownloadQueue(() => 1, () => {}, async () => new Response('data'));
   q.paused = true;
@@ -37,7 +37,7 @@ test('repeat admission uses original requested path after media destination chan
 
 test('manual rename checks stale previews and remains verifiable after restart', async t => {
   const { createEngine } = require('../dist/engine/engine');
-  const root = await fs.mkdtemp(path.join(os.tmpdir(),'media-edit-'));
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'media-edit-')));
   t.after(() => fs.rm(root,{recursive:true,force:true}));
   const target = path.join(root,'target'); await fs.mkdir(target);
   const credentials = {available:()=>false,encrypt:()=>{throw Error('unexpected')},decrypt:()=>{throw Error('unexpected')}};
@@ -89,7 +89,7 @@ test('manual rename checks stale previews and remains verifiable after restart',
 
 test('staged media rename survives released anchors and recovery', async t => {
   const { createEngine } = require('../dist/engine/engine');
-  const root = await fs.mkdtemp(path.join(os.tmpdir(),'media-edit-'));
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'media-edit-')));
   t.after(() => fs.rm(root,{recursive:true,force:true}));
   const target = path.join(root,'target'); await fs.mkdir(target); const staging = path.join(root,'staging'); await fs.mkdir(staging);
   const credentials = {available:()=>false,encrypt:()=>{throw Error('unexpected')},decrypt:()=>{throw Error('unexpected')}};
@@ -143,7 +143,7 @@ test('staged media rename survives released anchors and recovery', async t => {
 
 test('automatic rule plans canonical path before delivery and repeats do not duplicate', async t => {
   const { createEngine } = require('../dist/engine/engine');
-  const root = await fs.mkdtemp(path.join(os.tmpdir(),'media-rule-'));
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'media-rule-')));
   t.after(() => fs.rm(root,{recursive:true,force:true}));
   const target = path.join(root,'target'); await fs.mkdir(target);
   const credentials = {available:()=>false,encrypt:()=>{throw Error('unexpected')},decrypt:()=>{throw Error('unexpected')}};
@@ -173,7 +173,7 @@ test('automatic rule plans canonical path before delivery and repeats do not dup
 });
 for (const staged of [false,true]) test(`authenticated remote automatic media survives restart (${staged ? 'staged' : 'direct'})`, async t => {
   const {createEngine} = require('../dist/engine/engine'); const {startRemoteServer} = require('../dist/server/server'); const {RemoteEngine} = require('../dist/remote/client');
-  const root = await fs.mkdtemp(path.join(os.tmpdir(),'media-remote-')), target = path.join(root,'target'), staging = path.join(root,'stage');
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'media-remote-'))), target = path.join(root,'target'), staging = path.join(root,'stage');
   await fs.mkdir(target); await fs.mkdir(staging);
   const token = crypto.randomBytes(32).toString('base64url'), credentials = {available:()=>false,encrypt:()=>{throw Error('unexpected')},decrypt:()=>{throw Error('unexpected')}};
   const file = {id:1,parent_id:0,name:'Harbor.Signal.2024.1080p.mkv',size:4,file_type:'FILE'};
@@ -218,7 +218,7 @@ for (const staged of [false,true]) test(`authenticated remote automatic media su
 });
 
 test('pause aborts automatic subtitle work and resume continues the saved rule', async t => {
-  const {createEngine}=require('../dist/engine/engine'); const root=await fs.mkdtemp(path.join(os.tmpdir(),'media-pause-')), target=path.join(root,'target'); await fs.mkdir(target);
+  const {createEngine}=require('../dist/engine/engine'); const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'media-pause-'))), target=path.join(root,'target'); await fs.mkdir(target);
   t.after(()=>fs.rm(root,{recursive:true,force:true}));
   const credentials={available:()=>false,encrypt:()=>{throw Error()},decrypt:()=>{throw Error()}};
   const file={id:1,parent_id:0,name:'Harbor.Signal.2024.1080p.mkv',size:4,file_type:'FILE'}; let downloadCalls=0, notify; const started=new Promise(resolve=>notify=resolve);
@@ -238,7 +238,7 @@ test('pause aborts automatic subtitle work and resume continues the saved rule',
 });
 
 test('cancel aborts optional work and does not restart it on resume', async t => {
-  const {createEngine}=require('../dist/engine/engine'); const root=await fs.mkdtemp(path.join(os.tmpdir(),'media-pause-')), target=path.join(root,'target'); await fs.mkdir(target);
+  const {createEngine}=require('../dist/engine/engine'); const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'media-pause-'))), target=path.join(root,'target'); await fs.mkdir(target);
   t.after(()=>fs.rm(root,{recursive:true,force:true}));
   const credentials={available:()=>false,encrypt:()=>{throw Error()},decrypt:()=>{throw Error()}};
   const file={id:1,parent_id:0,name:'Harbor.Signal.2024.1080p.mkv',size:4,file_type:'FILE'}; let downloadCalls=0, notify; const started=new Promise(resolve=>notify=resolve);
@@ -258,7 +258,7 @@ test('cancel aborts optional work and does not restart it on resume', async t =>
 });
 
 test('changed delivered video blocks subtitle publication', async t => {
-  const {createEngine}=require('../dist/engine/engine'); const root=await fs.mkdtemp(path.join(os.tmpdir(),'media-pause-')), target=path.join(root,'target'); await fs.mkdir(target);
+  const {createEngine}=require('../dist/engine/engine'); const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'media-pause-'))), target=path.join(root,'target'); await fs.mkdir(target);
   t.after(()=>fs.rm(root,{recursive:true,force:true}));
   const credentials={available:()=>false,encrypt:()=>{throw Error()},decrypt:()=>{throw Error()}};
   const file={id:1,parent_id:0,name:'Harbor.Signal.2024.1080p.mkv',size:4,file_type:'FILE'}; let downloadCalls=0, notify, release; const started=new Promise(resolve=>notify=resolve); const gate=new Promise(resolve=>release=resolve);
@@ -279,7 +279,7 @@ test('changed delivered video blocks subtitle publication', async t => {
 
 test('Windows state replacement retries sharing errors without losing the prior state', {skip:process.platform!=='win32'}, async t => {
   const {createEngine} = require('../dist/engine/engine');
-  const root = await fs.mkdtemp(path.join(os.tmpdir(),'media-state-retry-'));
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'media-state-retry-')));
   const credentials = {available:()=>false,encrypt:()=>{throw Error('unexpected')},decrypt:()=>{throw Error('unexpected')}};
   const engine = await createEngine({stateDirectory:root,credentials});
   const statePath = path.join(root,'engine.json'); const initial=JSON.parse(await fs.readFile(statePath,'utf8'));

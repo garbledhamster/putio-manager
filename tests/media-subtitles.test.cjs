@@ -3,7 +3,7 @@ const {collectSubtitles}=require('../dist/core/media-subtitles');
 const srt=n=>Buffer.from(`1\n00:00:01,000 --> 00:00:02,000\nHarbor signal ${n}\n`);
 const item=(id,opts={})=>({attributes:{language:'en',foreign_parts_only:false,hearing_impaired:false,moviehash_match:false,release:'Harbor.Signal.2026.1080p',feature_details:{tmdb_id:42},files:[{file_id:id}],...opts}});
 test('fingerprint priority, failure fallback, content deduplication and restart cap',async()=>{
- const root=await fs.mkdtemp(path.join(os.tmpdir(),'subtitle-fixture-')); try {
+ const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'subtitle-fixture-'))); try {
   const videoPath=path.join(root,'Harbor Signal.mkv'); await fs.writeFile(videoPath,Buffer.alloc(131072,1));
   await fs.writeFile(path.join(root,'Harbor Signal.en.user.srt'),srt('duplicate'));
   const attempts=[], urls=[]; let search=0;
@@ -19,7 +19,7 @@ test('fingerprint priority, failure fallback, content deduplication and restart 
  } finally {await fs.rm(root,{recursive:true,force:true});}
 });
 test('unsafe provider URL, quota and identity conflict are controlled independently',async()=>{
- const root=await fs.mkdtemp(path.join(os.tmpdir(),'subtitle-fixture-'));try{
+ const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'subtitle-fixture-')));try{
   const videoPath=path.join(root,'episode.mkv');await fs.writeFile(videoPath,Buffer.alloc(131072));let external=0;
   const fetcher=async(url,init)=>{if(String(url).includes('/subtitles?')){const lang=new URL(url).searchParams.get('languages'); if(lang==='es')return new Response('',{status:429});return Response.json({data:[item(7,{feature_details:{tmdb_id:42,season_number:1,episode_number:3},release:'Harbor.S01E02.1080p'}),item(8,{feature_details:{tmdb_id:42,season_number:1,episode_number:2},release:'Harbor.S01E02.1080p'})]});} if(String(url).endsWith('/download'))return Response.json({link:'https://evil.example/payload'});external++;return new Response(srt('x'));};
   const r=await collectSubtitles({videoPath,root,originalName:'Harbor.S01E02.1080p.mkv',identity:{kind:'episode',title:'Harbor',tmdbId:42,season:1,episode:2},languages:['en','es'],apiKey:'secret',fetcher});assert.equal(r.en.saved,0);assert.match(r.es.message,/limit/);assert.equal(external,0);
@@ -27,7 +27,7 @@ test('unsafe provider URL, quota and identity conflict are controlled independen
 });
 
 test('three distinct tracks remain capped after restart and never replace existing companions',async()=>{
- const root=await fs.mkdtemp(path.join(os.tmpdir(),'subtitle-cap-'));try{
+ const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'subtitle-cap-')));try{
   const videoPath=path.join(root,'Harbor Signal.mkv'); await fs.writeFile(videoPath,Buffer.alloc(131072)); const companion=path.join(root,'Harbor Signal.en.srt'); await fs.writeFile(companion,srt('owned'));
   let requests=0; const fetcher=async(url,init)=>{requests++;if(String(url).includes('/subtitles?'))return Response.json({data:[item(1),item(2),item(3),item(4)]});if(String(url).endsWith('/download'))return Response.json({link:`https://dl.opensubtitles.com/${JSON.parse(init.body).file_id}`});return new Response(srt(String(url).split('/').pop()));};
   const input={videoPath,root,originalName:'Harbor.Signal.2026.1080p.mkv',identity:{kind:'movie',title:'Harbor Signal',tmdbId:42},languages:['en'],apiKey:'secret',fetcher};
@@ -36,7 +36,7 @@ test('three distinct tracks remain capped after restart and never replace existi
 });
 
 test('uses the provider’s parent-series search fields and exact regional language', async t => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'subtitle-episode-query-'));
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'subtitle-episode-query-')));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const videoPath = path.join(root, 'Harbor S01E02.mkv');
   await fs.writeFile(videoPath, Buffer.alloc(131072));

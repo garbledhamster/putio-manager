@@ -8,7 +8,7 @@ const { SettingsStore } = require("../dist/core/settings");
 const { PutioApi } = require("../dist/core/api");
 
 test("keeps provider credentials encrypted and separate from saved rule options", async t => {
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "putio-media-settings-"));
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "putio-media-settings-")));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
   const key = randomBytes(32);
   const credentials = {
@@ -79,7 +79,7 @@ test("saves provider credentials to an authenticated Remote engine without expos
   await assert.rejects(unsafe.execute("saveMediaProviders", [{ openSubtitlesKey: "fixture-private-key" }]), /SSH tunnel/);
   await unsafe.close();
 
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "putio-remote-media-keys-"));
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "putio-remote-media-keys-")));
   const root = path.join(directory, "downloads");
   const stateDirectory = path.join(directory, "state");
   await fs.mkdir(root);
