@@ -1503,13 +1503,15 @@ function renderMediaSettings(parent: HTMLElement) {
       : "Enable secure credential storage to save provider keys.";
     details.append(node("p", message), getKey("tmdb", "Get TMDB token"), getKey("openSubtitles", "Get OpenSubtitles key"));
   } else {
+    const fields = node("div"); fields.className = "provider-fields";
     const metadata = node("div"), subtitles = node("div");
-    metadata.className = subtitles.className = "field-row";
+    metadata.className = subtitles.className = "provider-field";
     inputField(metadata, "TMDB API Read Access Token", "media-tmdb-token", "password", "");
     metadata.append(getKey("tmdb", "Get TMDB token"));
     inputField(subtitles, "OpenSubtitles API key", "media-open-subtitles-key", "password", "");
     subtitles.append(getKey("openSubtitles", "Get OpenSubtitles key"));
-    details.append(metadata, subtitles);
+    fields.append(metadata, subtitles);
+    details.append(fields);
     const submit = button("Save provider credentials", "media-save-providers", () => {
       const tmdb = $<HTMLInputElement>("media-tmdb-token");
       const subtitle = $<HTMLInputElement>("media-open-subtitles-key");
@@ -1668,7 +1670,7 @@ function renderSettings() {
     content.append(row);
     if (typeof s.stageDownloads === "boolean" && typeof s.stagingDirectory === "string" && typeof s.stagingMaxBytes === "number" && typeof s.stagingMinimumFreeBytes === "number") {
       inputField(content, "Use temporary storage before copying to the download folder", "settings-stage-downloads", "checkbox", s.stageDownloads);
-      const stageRow = node("div"); stageRow.className = "directory-row";
+      const stageRow = node("div"); stageRow.className = "field-row";
       const stagePath = inputField(stageRow, "Temporary folder on the download host", "settings-staging-directory", "text", s.stagingDirectory);
       if (state!.target?.mode === "remote") stagePath.readOnly = true;
       else stageRow.append(button("Browse", "settings-staging-browse", () => void run(async () => { const d = await api.chooseDirectory(); if (d) stagePath.value = d; })));

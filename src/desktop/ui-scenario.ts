@@ -202,15 +202,23 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
     fixtureStage = `library-check-${label}`;
     const root = await fs.realpath(await evaluate<string>("window.putio.getState().then(s => s.settings.downloadDirectory)"));
     const movies = path.join(root, "Movies");
+    const existing = path.join(movies, "Library Signal (2024) - WEB-DL.mkv");
     await mkdir(movies, { recursive: true });
-    await writeFile(path.join(movies, "Library Signal (2024) - WEB-DL.mkv"), libraryFixtureBytes);
+    await writeFile(existing, libraryFixtureBytes);
     const openDirectory = fs.opendir;
-    let release!: () => void;
-    const gate = new Promise<void>(resolve => { release = resolve; });
+    const openFile = fs.open;
+    let releaseDirectory!: () => void;
+    let releaseFile!: () => void;
+    const directoryGate = new Promise<void>(resolve => { releaseDirectory = resolve; });
+    const fileGate = new Promise<void>(resolve => { releaseFile = resolve; });
     let reading = false;
     fs.opendir = async (directory, options) => {
-      if (directory === movies) { reading = true; await gate; }
+      if (directory === movies) { reading = true; await directoryGate; }
       return openDirectory(directory, options);
+    };
+    fs.open = async (file, flags, permissions) => {
+      if (file === existing) await fileGate;
+      return openFile(file, flags, permissions);
     };
     try {
       await click("#nav-files");
@@ -227,13 +235,33 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
       if (!reading) throw new Error("The library folder was not opened during the live check.");
       await waitFor("document.querySelector('#library-check')?.textContent.includes('Checking library folders') && !document.querySelector('#downloads-table')?.textContent.includes('Library.Signal.2024.1080p.mkv')", "live check before a result exists");
       await capture(`library-check-${label}-running`);
+      releaseDirectory();
+      await waitFor(`(() => {
+        const status = document.querySelector('#library-check')?.textContent ?? '';
+        return status.includes('Comparing possible matches') && status.includes('1 possible match') &&
+          !document.querySelector('#downloads-table')?.textContent.includes('Library.Signal.2024.1080p.mkv');
+      })()`, "live comparison count before the file read completes");
+      await capture(`library-check-${label}-comparing`);
     } finally {
       fs.opendir = openDirectory;
-      release();
+      fs.open = openFile;
+      releaseDirectory();
+      releaseFile();
     }
     await waitFor("document.querySelector('#library-check')?.textContent.includes('Found a verified copy') && document.querySelector('#downloads-table')?.textContent.includes('Already downloaded')", "visible duplicate outcome");
     await capture(`library-check-${label}-found`);
   };
+  const inlineActionAligned = (field: string, action: string) =>
+    `(() => {
+      const field = document.querySelector(${JSON.stringify(field)})?.getBoundingClientRect();
+      const action = document.querySelector(${JSON.stringify(action)})?.getBoundingClientRect();
+      return !!field && !!action && field.width > 0 && action.width > 0 &&
+        Math.abs(action.top - field.top) <= 1 && Math.abs(action.bottom - field.bottom) <= 1 && action.left >= field.right + 6;
+    })()`;
+  const providerActionsAligned = `${inlineActionAligned("#media-tmdb-token", "#media-get-key-tmdb")} &&
+    ${inlineActionAligned("#media-open-subtitles-key", "#media-get-key-openSubtitles")} &&
+    Math.abs(document.querySelector('#media-tmdb-token').getBoundingClientRect().right -
+      document.querySelector('#media-open-subtitles-key').getBoundingClientRect().right) <= 1`;
   if (process.argv.includes("--media-only")) {
     fixtureStage = "media-packaged-setup";
     await click("#setup-general");
@@ -264,6 +292,13 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
     await click("#nav-settings");
     await click("#settings-tab-downloads");
     await evaluate(`document.querySelector("#media-tmdb-token").closest("details").querySelector("summary").click()`);
+    if (!await evaluate<boolean>(providerActionsAligned)) throw new Error("The provider key buttons do not align with their fields.");
+    if (!await evaluate<boolean>(inlineActionAligned("#settings-directory", "#settings-browse")) ||
+        !await evaluate<boolean>(inlineActionAligned("#settings-staging-directory", "#settings-staging-browse"))) throw new Error("A Browse action does not align with its directory field.");
+    await evaluate("document.querySelector('#settings-directory').scrollIntoView({block:'start'})");
+    await capture("local-directory-actions");
+    await evaluate("document.querySelector('#media-provider-settings').scrollIntoView({block:'start'})");
+    await capture("local-provider-settings");
     await click("#media-get-key-tmdb");
     await click("#media-get-key-openSubtitles");
     if (!await evaluate<boolean>("document.querySelector('#media-tmdb-token')?.type === 'password' && document.querySelector('#media-open-subtitles-key')?.type === 'password'")) throw new Error("Provider fields are not masked.");
@@ -280,10 +315,23 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
     if (!await evaluate<boolean>(`document.querySelector('#dialog-media-filename').value.includes('Harbor Signal')`)) throw new Error("The matched destination was not suggested.");
     await input("#dialog-media-filename", "Curated/Harbor Signal 2024.mkv");
     if (!await evaluate<boolean>(`document.querySelector('#dialog-media-filename-detail')?.textContent.includes('Curated') && document.querySelector('#dialog-media-filename-detail')?.textContent.includes('Harbor Signal 2024.mkv')`)) throw new Error("The destination preview did not follow the edited path.");
-    await capture("media-editor-default");
+    if (!await evaluate<boolean>(`(() => {
+      const dialog = document.querySelector('#dialog').getBoundingClientRect();
+      return ['#dialog-cancel', '#dialog-submit'].every(id => {
+        const action = document.querySelector(id).getBoundingClientRect();
+        return action.top >= dialog.top && action.bottom <= dialog.bottom - 4 && action.bottom <= innerHeight;
+      });
+    })()`)) throw new Error("The media editor footer is clipped at the default size.");
     await resizeContextViewport(640, 560);
     await waitFor(`(() => { const d = document.querySelector("#dialog"); const r = d.getBoundingClientRect(); const f = document.querySelector("#dialog-submit").getBoundingClientRect(); document.querySelector("#dialog-media-match").focus(); return d.open && r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight && f.bottom <= r.bottom && document.activeElement.id === "dialog-media-match"; })()`, "narrow media editor and keyboard focus");
     await capture("media-editor-narrow");
+    await resizeContextViewport(892, 510);
+    await waitFor(`(() => {
+      const dialog = document.querySelector('#dialog');
+      const footer = dialog.querySelector('footer').getBoundingClientRect();
+      return dialog.open && footer.bottom <= dialog.getBoundingClientRect().bottom - 4;
+    })()`, "visible media editor footer after restoring the default window size");
+    await capture("media-editor-default");
     await click("#dialog-submit");
     await waitFor("window.putio.getState().then(s => s.jobs.some(j => j.fileId === '15' && j.media?.identity?.tmdbId === 833900 && j.media?.status === 'ready'))", "confirmed media match");
     const destination = await evaluate<string>("window.putio.getState().then(s => s.jobs.find(j => j.fileId === '15').destination)");
@@ -292,12 +340,16 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
     if (!nfo.includes("<title>Harbor Signal</title>")) throw new Error("Generated movie NFO is missing the title.");
 
     fixtureStage = "media-clear-lists";
+    await resizeContextViewport(640, 560);
     await click("#nav-transfers");
     await waitFor("document.querySelector('[data-transfer-id=\"16\"]')", "completed transfer row");
+    await waitFor("!document.querySelector('#transfers-clear').disabled", "clear transfers available for a completed row");
+    await capture("transfers-before-clear");
     await click("#transfers-clear");
     await waitFor("!document.querySelector('[data-transfer-id=\"16\"]') && document.querySelector('[data-transfer-id=\"3\"]')", "only completed transfer dismissed");
     await click("#transfers-refresh");
     await waitFor("!document.querySelector('[data-transfer-id=\"16\"]') && document.querySelector('[data-transfer-id=\"3\"]')", "transfer dismissal after refresh");
+    await waitFor("document.querySelector('#transfers-clear').disabled && window.putio.listTransfers().then(rows => rows.some(row => row.id === '3' && row.status === 'DOWNLOADING'))", "active transfer stays visible after clearing");
     await capture("transfers-cleared");
     await click("#nav-downloads");
     await waitFor(`document.querySelector('[data-job-id="${id}"]')`, "download still visible after clearing transfers");
@@ -317,6 +369,8 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
       await click("#nav-settings");
       await click("#settings-tab-downloads");
       await evaluate("document.querySelector('#media-tmdb-token')?.closest('details')?.querySelector('summary')?.click()");
+      if (!await evaluate<boolean>(providerActionsAligned) ||
+          !await evaluate<boolean>(inlineActionAligned("#settings-root", "#settings-use-root"))) throw new Error("A Remote settings action does not align with its field.");
       await waitFor("window.putio.getState().then(s => !s.mediaProviders?.metadata && !s.mediaProviders?.subtitles && s.mediaCredentialsEditable)", "Remote credential fields start empty");
       await click("#media-get-key-tmdb");
       await click("#media-get-key-openSubtitles");
@@ -327,6 +381,19 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
       await waitFor("document.querySelector('#media-provider-settings')?.open && [...document.querySelectorAll('#media-provider-settings p')].filter(p => p.textContent.includes('Credential saved')).length === 2", "visible provider readiness after save");
       await evaluate("document.querySelector('#media-provider-settings').scrollIntoView({block:'start'})");
       await capture("remote-provider-settings");
+      await resizeContextViewport(400, 680);
+      await evaluate("document.querySelector('#media-provider-settings').scrollIntoView({block:'start'})");
+      await waitFor(`(() => {
+        const pairs = [['#media-tmdb-token', '#media-get-key-tmdb'], ['#media-open-subtitles-key', '#media-get-key-openSubtitles']];
+        return pairs.every(([field, action]) => {
+          const f = document.querySelector(field).getBoundingClientRect();
+          const b = document.querySelector(action).getBoundingClientRect();
+          return b.top >= f.bottom + 6 && Math.abs(b.left - f.left) <= 1 && b.right <= f.right;
+        });
+      })()`, "provider actions stack under their own inputs at narrow width");
+      await evaluate("document.querySelector('#media-get-key-openSubtitles').focus()");
+      await waitFor("document.activeElement?.id === 'media-get-key-openSubtitles'", "keyboard focus on a narrow provider action");
+      await capture("remote-provider-settings-narrow");
     } finally { await other.close(); }
     return;
   }
