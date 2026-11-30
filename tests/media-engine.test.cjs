@@ -276,3 +276,29 @@ test('changed delivered video blocks subtitle publication', async t => {
   const deadline=Date.now()+5000; do {job=(await engine.getSnapshot()).jobs[0];if(job.media.status==='needs-review')break;if(Date.now()>deadline)throw Error('timeout '+JSON.stringify(job));await new Promise(resolve=>setTimeout(resolve,10));} while(true);
   assert.equal((await fs.readdir(path.dirname(job.destination))).filter(name=>name.endsWith('.srt')).length,0);
 });
+
+test('Windows state replacement retries sharing errors without losing the prior state', {skip:process.platform!=='win32'}, async t => {
+  const {createEngine} = require('../dist/engine/engine');
+  const root = await fs.mkdtemp(path.join(os.tmpdir(),'media-state-retry-'));
+  const credentials = {available:()=>false,encrypt:()=>{throw Error('unexpected')},decrypt:()=>{throw Error('unexpected')}};
+  const engine = await createEngine({stateDirectory:root,credentials});
+  const statePath = path.join(root,'engine.json'); const initial=JSON.parse(await fs.readFile(statePath,'utf8'));
+  const rename=fs.rename; let attempts=0, mode='recover'; const first=Object.assign(new Error('fixture sharing violation'),{code:'EPERM'});
+  fs.rename=async(from,to)=>{
+    if (String(to)===statePath) {
+      attempts++;
+      if (mode==='recover' && attempts<=2) { assert.equal(JSON.parse(await fs.readFile(statePath,'utf8')).paused,false); throw first; }
+      if (mode==='eio') throw Object.assign(new Error('fixture I/O error'),{code:'EIO'});
+      if (mode==='exhaust') throw attempts===1 ? first : Object.assign(new Error('later sharing violation'),{code:'EPERM'});
+    }
+    return rename(from,to);
+  };
+  t.after(async()=>{fs.rename=rename;await engine.close();await fs.rm(root,{recursive:true,force:true});});
+  await engine.execute('pause');
+  assert.ok(attempts>=3); let saved=JSON.parse(await fs.readFile(statePath,'utf8')); assert.equal(saved.id,initial.id);assert.equal(saved.paused,true);
+  attempts=0;mode='eio';await assert.rejects(engine.execute('resume'),{code:'EIO'});assert.equal(attempts,1);
+  saved=JSON.parse(await fs.readFile(statePath,'utf8'));assert.equal(saved.id,initial.id);assert.equal(saved.paused,true);
+  attempts=0;mode='exhaust';await assert.rejects(engine.execute('resume'),error=>error===first);assert.equal(attempts,5);
+  saved=JSON.parse(await fs.readFile(statePath,'utf8'));assert.equal(saved.id,initial.id);assert.equal(saved.paused,true);
+  const pending=JSON.parse(await fs.readFile(statePath+'.tmp','utf8'));assert.equal(pending.id,initial.id);assert.equal(pending.paused,false);
+});

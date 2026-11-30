@@ -457,8 +457,17 @@ export class ApplicationEngine implements EngineClient {
     this.writes = this.writes.catch(() => {}).then(async () => {
       await fs.mkdir(this.options.stateDirectory, { recursive: true });
       const file = path.join(this.options.stateDirectory, "engine.json");
-      await fs.writeFile(file + ".tmp", json, { mode: 0o600 });
-      await fs.rename(file + ".tmp", file);
+      await fs.writeFile(file + ".tmp", json, { mode: 0o600, flush: true });
+      let firstSharingError: unknown;
+      for (let attempt = 0; ; attempt++) {
+        try { await fs.rename(file + ".tmp", file); break; }
+        catch (error) {
+          if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+          firstSharingError ??= error;
+          if (attempt >= 4) throw firstSharingError;
+          await new Promise(resolve => setTimeout(resolve, 20 * 2 ** attempt));
+        }
+      }
     });
     return this.writes;
   }
