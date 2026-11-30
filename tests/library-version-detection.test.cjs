@@ -9,7 +9,7 @@ const { planMedia } = require(path.join(process.env.PUTIO_TEST_DIST || '../dist'
 const file = (name, bytes = 'video') => ({ id: '1', parentId: '0', name, size: Buffer.byteLength(bytes), sha1: crypto.createHash('sha1').update(bytes).digest('hex'), isFolder: false, contentType: 'video/x-matroska' });
 const movie = { kind: 'movie', title: 'Harbor', year: 2024, tmdbId: 42 };
 async function fixture(t, identity = movie) {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'putio-library-'));
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'putio-library-')));
   t.after(() => fs.rm(root, {recursive:true, force:true}));
   const incoming = file('Harbor.2024.mkv');
   const canonicalPath = planMedia(root, incoming.name, identity).destination;

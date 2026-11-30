@@ -105,9 +105,18 @@ test('noncredential settings do not turn a rejected saved token into a connected
 });
 
 test('progress persistence errors are reported without an unhandled rejection', async t => {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'engine-progress-'));
-  const target = path.join(dir,'target'); await fs.mkdir(target);
-  t.after(() => fs.rm(dir,{recursive:true,force:true}));
+  const tempRoot = await fs.realpath(os.tmpdir());
+  const dir = await fs.mkdtemp(path.join(tempRoot, 'engine-progress-'));
+  assert.equal(path.dirname(dir), tempRoot);
+  const target = path.join(dir, 'target');
+  const writeFile = fs.writeFile;
+  let engine;
+  t.after(async () => {
+    fs.writeFile = writeFile;
+    await engine?.close();
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+  await fs.mkdir(target);
   const json = data => new Response(JSON.stringify(data),{status:200});
   let streamController;
   const transport = async url => {
@@ -118,17 +127,25 @@ test('progress persistence errors are reported without an unhandled rejection', 
     if (u.pathname === '/bytes') return new Response(new ReadableStream({start(c) { streamController = c; }}));
     throw Error('unexpected request');
   };
-  const stateDir = path.join(dir,'state');
-  const engine = await createEngine({stateDirectory:stateDir,credentials,token:'fixture',apiBase:'http://fixture.test/',transport,roots:[{id:'root',label:'Root',path:target}]});
-  await engine.execute('selectDownloadRoot',['root']);
-  await engine.execute('downloadFile',['1']);
+  const stateDir = path.join(dir, 'state');
+  engine = await createEngine({ stateDirectory: stateDir, credentials, token: 'fixture', apiBase: 'http://fixture.test/', transport, roots: [{ id: 'root', label: 'Root', path: target }] });
+  await engine.execute('selectDownloadRoot', ['root']);
+  await engine.execute('downloadFile', ['1']);
   await until(() => !!streamController);
-  await new Promise(r => setTimeout(r,50));
-  const obstruction = path.join(stateDir,'engine.json.tmp'); await fs.mkdir(obstruction);
+  const temporaryState = path.join(stateDir, 'engine.json.tmp');
+  let failedWrite = false;
+  fs.writeFile = async (...args) => {
+    const [file, contents] = args;
+    if (!failedWrite && String(file) === temporaryState && typeof contents === 'string' &&
+        JSON.parse(contents).jobs.some(job => job.status === 'downloading' && job.bytesReceived === 4)) {
+      failedWrite = true;
+      throw Object.assign(new Error('Generated progress write failure.'), { code: 'EIO' });
+    }
+    return writeFile(...args);
+  };
   streamController.enqueue(new TextEncoder().encode('part'));
   await until(async () => (await engine.getSnapshot()).connection.message === 'Could not save engine state.');
-  await fs.rm(obstruction,{recursive:true});
-  await engine.close();
+  assert.equal(failedWrite, true);
 });
 
 test('local and HTTP clients share pause, receipt, queue and completed bytes behavior', async t => {
