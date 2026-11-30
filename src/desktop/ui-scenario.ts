@@ -59,12 +59,13 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
     const deadline = Date.now() + 15000;
     while (true) {
       const bounds = window.getBounds();
-      if (bounds.width === width && bounds.height === height) break;
+      // Native scaling can round requested window dimensions by two logical pixels.
+      if (Math.abs(bounds.width - width) <= 2 && Math.abs(bounds.height - height) <= 2) break;
       if (Date.now() >= deadline) throw new Error(`UI smoke native resize timed out: stage=${fixtureStage}; requested=${width}x${height}; observed=${bounds.width}x${bounds.height}`);
       await new Promise<void>(resolve => setTimeout(resolve, 100));
     }
     const [contentWidth, contentHeight] = window.getContentSize();
-    await waitFor(`innerWidth === ${contentWidth} && innerHeight === ${contentHeight}`, "renderer viewport matches native content bounds");
+    await waitFor(`Math.abs(innerWidth - ${contentWidth}) <= 2 && Math.abs(innerHeight - ${contentHeight}) <= 2`, "renderer viewport matches native content bounds");
     let timer: ReturnType<typeof setTimeout> | undefined;
     try { await Promise.race([evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))"), new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`UI smoke frame settlement timed out: stage=${fixtureStage}`)), 15000); })]); }
     finally { if (timer) clearTimeout(timer); }
@@ -231,6 +232,10 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
     await click(`[data-job-id="${id}"]`);
     await click("#downloads-edit-media");
     await waitFor("document.querySelector('#dialog-media-match')?.value === '0' && document.querySelector('#dialog-fields')?.textContent.includes('TMDB movie 833900')", "matched preview and Jellyfin destination");
+    await capture("media-editor-default");
+    await resizeContextViewport(640, 560);
+    await waitFor(`(() => { const d = document.querySelector("#dialog"); const r = d.getBoundingClientRect(); const f = document.querySelector("#dialog-submit").getBoundingClientRect(); document.querySelector("#dialog-media-match").focus(); return d.open && r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight && f.bottom <= r.bottom && document.activeElement.id === "dialog-media-match"; })()`, "narrow media editor and keyboard focus");
+    await capture("media-editor-narrow");
     await click("#dialog-submit");
     await waitFor("window.putio.getState().then(s => s.jobs.some(j => j.fileId === '15' && j.media?.identity?.tmdbId === 833900 && j.media?.status === 'ready'))", "confirmed media match");
     const destination = await evaluate<string>("window.putio.getState().then(s => s.jobs.find(j => j.fileId === '15').destination)");

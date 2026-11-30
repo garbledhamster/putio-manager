@@ -149,3 +149,18 @@ test('Downloads failures inspect the current download owner and fresh open basel
     return true;
   });
 });
+
+test('Windows desktop rounding keeps narrow coverage on the actual content viewport', async () => {
+  const window = {
+    setSize() {},
+    getBounds() { return { width: 642, height: 560 }; },
+    getContentSize() { return [625, 521]; },
+    webContents: { async executeJavaScript(expression) {
+      return vm.runInNewContext(expression, {
+        innerWidth: 627, innerHeight: 520, Promise,
+        requestAnimationFrame(callback) { setImmediate(() => callback(0)); },
+      });
+    } },
+  };
+  await boundaries(window).resizeContextViewport(640, 560);
+});
