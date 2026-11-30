@@ -224,6 +224,8 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
     await click("#nav-settings");
     await click("#settings-tab-downloads");
     await evaluate(`document.querySelector("#media-tmdb-token").closest("details").querySelector("summary").click()`);
+    await click("#media-get-key-tmdb");
+    await click("#media-get-key-openSubtitles");
     await input("#media-tmdb-token", "fixture-media");
     await click("#media-save-providers");
     await waitFor("window.putio.getState().then(s => s.mediaProviders?.metadata)", "generated metadata credential ready");

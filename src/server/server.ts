@@ -70,6 +70,8 @@ export async function startRemoteServer(engine: EngineClient, options: RemoteSer
         for await (const chunk of req) { size += chunk.length; if (size > 65536) return fail(res, 413, "too_large", "Request too large."); chunks.push(chunk); }
         let body: any; try { body = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { return fail(res, 400, "invalid_request", "Invalid request."); }
         if (!body || typeof body !== "object" || Array.isArray(body) || !commands.has(body.command) || !Array.isArray(body.args) || body.args.length > 32 || (body.requestId !== undefined && (typeof body.requestId !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(body.requestId)))) return fail(res, 400, "invalid_request", "Invalid command.");
+        if (body.command === "saveMediaProviders" && !["127.0.0.1", "::1"].includes(req.socket.remoteAddress?.replace(/^::ffff:/, "") ?? ""))
+          return fail(res, 400, "media_connection", "Use an SSH tunnel or server credential files to save media credentials.");
         if (body.command === "saveSettings" && body.args[0] && typeof body.args[0] === "object" && "token" in body.args[0]) return fail(res, 400, "invalid_request", "Account credentials must be configured on the server.");
         const value = await engine.execute(body.command as EngineCommand, body.args, body.requestId);
         return send(res, 200, { ok: true, value: value === undefined ? null : value });

@@ -1,3 +1,13 @@
+export type MediaProviderName = "tmdb" | "openSubtitles";
+
+export function mediaProviderPage(provider: unknown): string {
+  switch (provider) {
+    case "tmdb": return "https://www.themoviedb.org/settings/api";
+    case "openSubtitles": return "https://www.opensubtitles.com/en/consumers";
+    default: throw new Error("Choose a supported media provider.");
+  }
+}
+
 export interface MediaIdentity {
   kind: "movie" | "episode";
   title: string;

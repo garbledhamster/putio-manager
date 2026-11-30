@@ -10,7 +10,8 @@ import { runUiScenario } from "./ui-scenario";
 import { createEngine, ApplicationEngine, EngineStartupFailure, QuiescentEngineOwner } from "../engine/engine";
 import { EngineClient, EngineCommand, EngineSnapshot } from "../engine/contracts";
 import { startRemoteServer } from "../server/server";
-import { RemoteEngine } from "../remote/client";
+import { canSendMediaCredentials, RemoteEngine } from "../remote/client";
+import { mediaProviderPage } from "../media";
 import { defaultSettings } from "../core/settings";
 import { RemoteFile, Settings, Snapshot, validateAccountLink } from "../shared";
 import { runAgentCommand, safeAgentError } from "../server/agent-cli";
@@ -182,7 +183,7 @@ function publish(value: Snapshot) {
   if (window && !window.isDestroyed()) window.webContents.send("state", value);
 }
 function decorated(value: EngineSnapshot): Snapshot {
-  return { ...value, settings: { ...value.settings, autoStartApplication: integration.startupSupported && integration.getStartup() }, target: target("connected"), account: value.connection, roots: value.roots, paused: value.paused };
+  return { ...value, mediaCredentialsEditable: value.mediaSupported === true && value.secureStorageAvailable && (mode === "local" || canSendMediaCredentials(config.url)), settings: { ...value.settings, autoStartApplication: integration.startupSupported && integration.getStartup() }, target: target("connected"), account: value.connection, roots: value.roots, paused: value.paused };
 }
 function unavailable(message: string): Snapshot {
   return { settings: { ...defaultSettings }, hasToken: false, secureStorageAvailable: credentials.available(), rules: [], jobs: [], scanStatus: "unavailable", timeZone: "", nextRuleRuns: {}, target: target("error", message), roots: [] };
@@ -316,10 +317,16 @@ function bindHandlers() {
     assertTarget(context);
     return result;
   });
+  bind("openMediaProviderPage", async (provider: unknown) => {
+    const url = mediaProviderPage(provider);
+    if (!smoke) await shell.openExternal(url);
+  });
   bind("saveMediaProviders", async (input: unknown) => {
-    if (!credentials.available()) throw new Error("Secure storage is unavailable for media credentials.");
-    if (mode !== "local") throw new Error("Configure media providers on the remote server.");
     const context = captureTarget();
+    const snapshot = await context.engine.getSnapshot();
+    assertTarget(context);
+    if (!snapshot.mediaSupported) throw new Error("Update the remote engine to edit media.");
+    if (!snapshot.secureStorageAvailable) throw new Error("Secure storage is unavailable for media credentials.");
     const result = await context.engine.execute("saveMediaProviders", [input]) as EngineSnapshot;
     assertTarget(context);
     return decorated(result);

@@ -1,5 +1,5 @@
 import type { DesktopUpdateStatus } from "./desktop/update-types";
-import type { MediaEdit, MediaPreview, MediaProviderInput, MediaProviderReadiness, MediaResult, MediaRule } from "./media";
+import type { MediaEdit, MediaPreview, MediaProviderInput, MediaProviderName, MediaProviderReadiness, MediaResult, MediaRule } from "./media";
 export interface RemoteFile {
   id: string;
   parentId: string;
@@ -84,6 +84,7 @@ export interface Snapshot {
   fileMovesSupported?: boolean;
   mediaSupported?: boolean;
   mediaProviders?: MediaProviderReadiness;
+  mediaCredentialsEditable?: boolean;
   settings: Settings;
   hasToken: boolean;
   secureStorageAvailable: boolean;
@@ -117,6 +118,7 @@ export interface PutioBridge {
   applyMedia(id: string, token: string, edit: MediaEdit): Promise<MediaResult>;
   retryMediaSubtitles(id: string, languages: string[]): Promise<MediaResult>;
   saveMediaProviders(input: MediaProviderInput): Promise<Snapshot>;
+  openMediaProviderPage(provider: MediaProviderName): Promise<void>;
   listFiles(parentId: string): Promise<RemoteFile[]>;
   moveFile(id: string, parentId: string): Promise<void>;
   renameFile(id: string, name: string): Promise<void>;

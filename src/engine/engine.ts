@@ -865,7 +865,7 @@ export class ApplicationEngine implements EngineClient {
     if (index < 0 || JSON.stringify(previous[index].schedule) !== JSON.stringify(rule.schedule)) this.nextRuns[rule.id] = this.nextRun(rule, this.now());
     this.emit();
   }
-  private mediaProviders(): MediaProviderInput { return { ...this.store.mediaProviders, ...this.options.mediaProviders }; }
+  private mediaProviders(): MediaProviderInput { return { ...this.options.mediaProviders, ...this.store.mediaProviders }; }
   private languages(value: unknown): string[] {
     if (!Array.isArray(value) || value.length > 10 || value.some(item => !isMediaLanguage(item)) || new Set(value).size !== value.length) throw new Error("Invalid subtitle languages.");
     return [...value];
@@ -1035,7 +1035,7 @@ export class ApplicationEngine implements EngineClient {
     await this.persist(); this.emit(); return structuredClone(job.media);
   }
   private async saveMediaProviders(value: unknown): Promise<EngineSnapshot> {
-    if (this.roots.length) throw new Error("Configure media providers on the server.");
+    if (!this.options.credentials.available()) throw new Error("Secure storage is unavailable for media credentials.");
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid media providers.");
     const input = value as Record<string, unknown>;
     if (!isMediaProviderInput(input)) throw new Error("Invalid media providers.");

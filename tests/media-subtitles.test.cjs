@@ -44,6 +44,8 @@ test('uses the provider’s parent-series search fields and exact regional langu
   const fetcher = async (value, init) => {
     const url = new URL(value);
     if (url.pathname.endsWith('/subtitles')) {
+      const ordered = [...url.searchParams.keys()];
+      assert.deepEqual(ordered, [...ordered].sort());
       assert.equal(url.searchParams.get('parent_tmdb_id'), '42');
       assert.equal(url.searchParams.get('tmdb_id'), null);
       assert.equal(url.searchParams.get('season_number'), '1');

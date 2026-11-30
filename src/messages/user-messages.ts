@@ -58,8 +58,9 @@ export function classifyUserError(error: unknown, context: UserMessageContext = 
   if (/media preview is stale|media file changed|selected engine changed.*open/.test(t)) return "media-stale";
   if (/media job is not available|media edit is paused|media sidecars need review|media file is not verified/.test(t)) return "media-unavailable";
   if (/media (?:sidecar.*(?:changed|cannot be verified|missing)|edit (?:was interrupted|requires recovery)|cleanup was interrupted|job recovery is still active|recovery (?:is unavailable|path changed)|source is missing|publication verification failed)|invalid media sidecar recovery|subtitle lookup interrupted/.test(t)) return "media-recovery";
-  if (/invalid media (edit|match|filename|providers|name|identity|destination|rule|job)|invalid episode identity|invalid subtitle languages|choose a media match|^unsafe location$/.test(t)) return "media-input";
+  if (/invalid media (edit|match|filename|providers|name|identity|destination|rule|job)|invalid episode identity|invalid subtitle languages|choose a supported media provider|choose a media match|^unsafe location$/.test(t)) return "media-input";
   if (/update the remote engine to edit media/.test(t)) return "media-update";
+  if (/use an ssh tunnel or server credential files/.test(t)) return "media-provider";
   if (/metadata (lookup timed out|provider (request failed|response is too large|returned invalid data))|configure media providers on the server|could not save media providers|^(provider quota|provider unavailable|response too large|invalid response)$/.test(t)) return "media-provider";
   if (/concurrency must be between 1 and 20/.test(t)) return "parallel-range";
   if (/interval must be between 10 and 86400|interval must be a positive whole number of seconds/.test(t)) return "interval-range";

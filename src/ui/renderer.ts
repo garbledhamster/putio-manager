@@ -4,7 +4,7 @@ import { icon } from "./icons.js";
 import { makeParagraphsCopyable, setCopyableMessage } from "./copy-message.js";
 import { canCheckRules, requestRuleCheck } from "./rule-check.js";
 import { presentUserError } from "./user-messages.js";
-import type { MediaEdit } from "../media";
+import type { MediaEdit, MediaProviderName } from "../media";
 import type { DesktopUpdateStatus, DesktopUpdateError } from "../desktop/update-types";
 
 type View = "files" | "downloads" | "transfers" | "rules" | "settings";
@@ -1382,19 +1382,28 @@ function renderDesktopUpdates(content: HTMLElement) {
 function renderMediaSettings(parent: HTMLElement) {
   const details = node("details"); details.className = "disclosure";
   details.append(node("summary", "Media cleanup providers"));
+  const getKey = (provider: MediaProviderName, label: string) => button(label, `media-get-key-${provider}`, () => void run(() => api.openMediaProviderPage(provider)));
   if (!state?.mediaSupported) {
-    details.append(node("p", "Update the Remote server to use media cleanup."));
+    details.append(node("p", "Update the Remote server to use media cleanup."), getKey("tmdb", "Get TMDB token"), getKey("openSubtitles", "Get OpenSubtitles key"));
     parent.append(details);
     return;
   }
   const readiness = state.mediaProviders;
   details.append(node("p", `TMDB metadata · ${readiness?.metadata ? "Credential saved" : "Setup needed"}`));
   details.append(node("p", `OpenSubtitles · ${readiness?.subtitles ? "Credential saved" : "Setup needed"}`));
-  if (state.target?.mode === "remote") {
-    details.append(node("p", "Set tmdbTokenFile and openSubtitlesKeyFile in the Remote server configuration. Restart the server to load them."));
+  if (!state.mediaCredentialsEditable) {
+    const message = state.target?.mode === "remote"
+      ? "Use an SSH tunnel to save keys here, or configure credential files on the Remote server."
+      : "Enable secure credential storage to save provider keys.";
+    details.append(node("p", message), getKey("tmdb", "Get TMDB token"), getKey("openSubtitles", "Get OpenSubtitles key"));
   } else {
-    inputField(details, "TMDB API Read Access Token", "media-tmdb-token", "password", "");
-    inputField(details, "OpenSubtitles API key", "media-open-subtitles-key", "password", "");
+    const metadata = node("div"), subtitles = node("div");
+    metadata.className = subtitles.className = "field-row";
+    inputField(metadata, "TMDB API Read Access Token", "media-tmdb-token", "password", "");
+    metadata.append(getKey("tmdb", "Get TMDB token"));
+    inputField(subtitles, "OpenSubtitles API key", "media-open-subtitles-key", "password", "");
+    subtitles.append(getKey("openSubtitles", "Get OpenSubtitles key"));
+    details.append(metadata, subtitles);
     const submit = button("Save provider credentials", "media-save-providers", () => {
       const tmdb = $<HTMLInputElement>("media-tmdb-token");
       const subtitle = $<HTMLInputElement>("media-open-subtitles-key");

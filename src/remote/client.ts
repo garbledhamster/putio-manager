@@ -1,6 +1,14 @@
 import { EngineClient, EngineCommand, EngineSnapshot } from "../engine/contracts";
 import { isSnapshot } from "./protocol";
 
+export function canSendMediaCredentials(address: string): boolean {
+  try {
+    const url = new URL(address);
+    return url.protocol === "https:" ||
+      (url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname));
+  } catch { return false; }
+}
+
 class RemoteRequestError extends Error {}
 
 export class RemoteEngine implements EngineClient {
@@ -22,7 +30,7 @@ export class RemoteEngine implements EngineClient {
         if (res.status === 404) throw new RemoteRequestError("Remote engine version is incompatible. Update the remote server before using it.");
         let code = ""; try { const body: any = await res.json(); if (body && body.ok === false && typeof body.error?.code === "string") code = body.error.code; } catch { /* use generic error */ }
         if (code === "move_rejected") throw new RemoteRequestError("put.io could not move the item to this folder.");
-        const messages: Record<string, string> = { unauthorized: "Remote authorization failed.", conflict: "The remote engine cannot perform this action in its current state.", invalid_command: "The remote engine rejected the command or its settings.", invalid_request: "The remote engine rejected the request.", account_auth: "The server account needs authorization or validation.", provider_unavailable: "The server could not contact put.io or complete the request.", busy: "The remote engine is busy.", media_stale: "Media preview is stale; preview again.", media_unavailable: "Media job is not available for editing.", media_input: "Invalid media edit." };
+        const messages: Record<string, string> = { unauthorized: "Remote authorization failed.", conflict: "The remote engine cannot perform this action in its current state.", invalid_command: "The remote engine rejected the command or its settings.", invalid_request: "The remote engine rejected the request.", account_auth: "The server account needs authorization or validation.", provider_unavailable: "The server could not contact put.io or complete the request.", busy: "The remote engine is busy.", media_stale: "Media preview is stale; preview again.", media_unavailable: "Media job is not available for editing.", media_input: "Invalid media edit.", media_connection: "Use an SSH tunnel or server credential files to save media credentials." };
         throw new RemoteRequestError(messages[code] || "Remote engine request failed.");
       }
       const value: any = await res.json();
@@ -35,10 +43,12 @@ export class RemoteEngine implements EngineClient {
   }
   async getSnapshot() { const value = await this.request("/v2/state"); if (value?.engine?.protocolVersion !== 2) throw new Error("Remote engine version is incompatible. Update the remote server before using it."); if (!isSnapshot(value)) throw new Error("Invalid remote snapshot."); return value; }
   async execute(command: EngineCommand, args: unknown[] = [], requestId?: string) {
+    if (command === "saveMediaProviders" && !canSendMediaCredentials(this.url))
+      throw new Error("Use an SSH tunnel or server credential files to save media credentials.");
     const snapshot = await this.getSnapshot();
     const media = command === "previewMedia" || command === "applyMedia" || command === "retryMediaSubtitles";
-    if (media && !snapshot.mediaSupported) throw new Error("Update the remote engine to edit media.");
-    return this.request("/v2/commands", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ command, args, requestId }) }, media ? 90000 : 15000);
+    if ((media || command === "saveMediaProviders") && !snapshot.mediaSupported) throw new Error("Update the remote engine to edit media.");
+    return this.request("/v2/commands", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ command, args, requestId }), ...(command === "saveMediaProviders" ? { redirect: "error" as const } : {}) }, media ? 90000 : 15000);
   }
   subscribe(listener: (snapshot: EngineSnapshot) => void, onError?: (error: Error) => void) {
     const controller = new AbortController(); this.controllers.add(controller);

@@ -472,8 +472,9 @@ Select the subtitle languages you want. Each language gets up to three distinct 
 
 **Provider setup on the download engine**
 
-- Local. Open **Settings → Downloads → Media cleanup providers**. Save your TMDB API Read Access Token and, if you want subtitles, your OpenSubtitles.com API key. Keep the desktop app's secure credential storage available. [TMDB API access](https://developer.themoviedb.org/docs/authentication-application) · [OpenSubtitles.com API](https://ai.opensubtitles.com/api-docs)
-- Remote. In the server's private JSON configuration, set `tmdbTokenFile` and optionally `openSubtitlesKeyFile` to absolute paths to regular files owned by the service user with owner-only permissions. Put one credential in each file. Restart the existing service and check readiness in **Settings → Downloads**. An unsupported older Remote server keeps ordinary downloads and needs an update for media cleanup.
+- Local or tunneled Remote. Open **Settings → Downloads → Media cleanup providers**. **Get TMDB token** opens TMDB’s API settings. **Get OpenSubtitles key** opens its API Consumers page. Paste the values into the password fields and save them on the selected download engine. [TMDB API access](https://developer.themoviedb.org/docs/authentication-application) · [OpenSubtitles.com API](https://ai.opensubtitles.com/api-docs)
+  For Remote, connect through an SSH tunnel or an HTTPS proxy that forwards to the engine over loopback. Use the headless setup for a direct HTTP connection.
+- Headless Remote setup. In the server’s private JSON configuration, set `tmdbTokenFile` and optionally `openSubtitlesKeyFile` to absolute paths to regular files owned by the service user with owner-only permissions. Put one credential in each file. Restart the existing service and check readiness in **Settings → Downloads**. Credentials saved from the app take precedence over these files. An unsupported older Remote server keeps ordinary downloads and needs an update for media cleanup.
 
 Test a small authorized title with source deletion disabled before enabling cleanup on a library rule. Scan it in Jellyfin and select the downloaded tracks in playback. If identification or a subtitle lookup fails, use the separate media status and retry from Downloads.
 

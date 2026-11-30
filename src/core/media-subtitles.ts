@@ -141,8 +141,10 @@ export async function collectSubtitles(input: Input): Promise<Record<string, Sub
         params.set("season_number", String(input.identity.season));
         params.set("episode_number", String(input.identity.episode));
       } else params.set("tmdb_id", String(input.identity.tmdbId));
+      // OpenSubtitles redirects unordered query parameters. Send its canonical order directly.
+      params.sort();
       const searches: string[] = [];
-      if (hash) { const q = new URLSearchParams(params); q.set("moviehash", hash); q.set("moviehash_match", "only"); searches.push(q.toString()); }
+      if (hash) { const q = new URLSearchParams(params); q.set("moviehash", hash); q.set("moviehash_match", "only"); q.sort(); searches.push(q.toString()); }
       searches.push(params.toString());
       const candidates: Candidate[] = []; let searchFailed = false;
       for (const query of searches) {
