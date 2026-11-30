@@ -97,6 +97,8 @@ export class ApplicationEngine implements EngineClient {
   private versionTasks = new Map<string, AbortController>();
   private versionRecovered = new Set<string>();
   private cleanupCheckAfter = 0;
+  private versionPauseRequested = false;
+  private versionPauseGeneration = 0;
   private cleanupSessionToken?: string;
   private versionCloudKeeps = new Set<string>();
   private readonly versionCleanup = new LibraryVersionCleanup({
@@ -121,7 +123,7 @@ export class ApplicationEngine implements EngineClient {
     persist: receipt => this.saveVersionCleanup(receipt),
     deleteFile: async fileId => {
       this.ensureOpen();
-      if (this.state.paused || this.versionTasks.size || !this.cleanupSessionToken || this.store.token !== this.cleanupSessionToken || this.versionCloudKeeps.has(fileId))
+      if (this.state.paused || this.versionPauseRequested || this.versionTasks.size || !this.cleanupSessionToken || this.store.token !== this.cleanupSessionToken || this.versionCloudKeeps.has(fileId))
         throw new Error("Put.io removal authorization changed.");
       await this.api.deleteFile(id(fileId));
     },
@@ -464,7 +466,7 @@ export class ApplicationEngine implements EngineClient {
     this.emit();
   }
   private async allowVersionCleanup(receipt: CleanupReceipt): Promise<boolean> {
-    if (this.closed || this.state.paused || this.versionTasks.size || !this.store.token || this.versionCloudKeeps.has(receipt.source.id)) return false;
+    if (this.closed || this.state.paused || this.versionPauseRequested || this.versionTasks.size || !this.store.token || this.versionCloudKeeps.has(receipt.source.id)) return false;
     const explicitlyKept = Object.values(this.state.descriptions).some(source => source.versionRetainCloud &&
       source.file.id === receipt.source.id && (!source.versionAccount || source.versionAccount === receipt.accountId));
     if (explicitlyKept) return false;
@@ -483,7 +485,7 @@ export class ApplicationEngine implements EngineClient {
     });
   }
   private scheduleVersionCleanup(now: number): void {
-    if (this.closed || this.state.paused || this.cleanupFlight || this.versionTasks.size || now < this.cleanupCheckAfter) return;
+    if (this.closed || this.state.paused || this.versionPauseRequested || this.cleanupFlight || this.versionTasks.size || now < this.cleanupCheckAfter) return;
     const due = Object.values(this.state.versionCleanups ?? {}).filter(receipt =>
       receipt && ["pending", "held", "in-flight"].includes(receipt.state) &&
       Number.isFinite(receipt.dueAt) && receipt.dueAt <= now);
@@ -492,7 +494,7 @@ export class ApplicationEngine implements EngineClient {
     this.cleanupSessionToken = this.store.token;
     const task = (async () => {
       for (const receipt of due) {
-        if (this.closed || this.state.paused) return;
+        if (this.closed || this.state.paused || this.versionPauseRequested) return;
         await this.versionCleanup.process(receipt, now);
       }
     })();
@@ -672,7 +674,7 @@ export class ApplicationEngine implements EngineClient {
     const found = await findLibraryCopy({ root: source.root, incoming: source.file, mediaIdentity: identity,
       canonicalPath: plan?.destination, candidates: history, signal }).catch(() => ({ review: true } as const));
     this.ensureOpen();
-    if (this.state.paused && !explicit) return "";
+    if ((this.state.paused || this.versionPauseRequested) && !explicit) return "";
     if (tokenAtStart !== this.store.token) throw new Error("The connected account changed.");
     if (!found) return;
     if ("review" in found) return this.saveSkippedVersion(source, jobId,
@@ -697,7 +699,7 @@ export class ApplicationEngine implements EngineClient {
         filesize: source.file.size, temporaryRoot: workspace, signal, executable: this.options.ffprobePath });
     } catch { /* Some original formats cannot be probed without staging. */ }
     this.ensureOpen();
-    if (this.state.paused && !explicit) return "";
+    if ((this.state.paused || this.versionPauseRequested) && !explicit) return "";
     if (tokenAtStart !== this.store.token) throw new Error("The connected account changed.");
     const quality = compareLibraryVersions(local, claimed, { sameEdition: true, suspectedUpscale: /\bupscal(?:e|ed|ing)\b/i.test(source.file.name) });
     if (quality.outcome === "existing") return this.saveSkippedVersion(source, jobId,
@@ -719,7 +721,7 @@ export class ApplicationEngine implements EngineClient {
     source.dir = path.join(workspace, jobId);
   }
   private scheduleLibraryVersions(): void {
-    if (this.closed || this.state.paused || this.accepting || this.cleanupFlight || this.versionFlight || this.versionTasks.size) return;
+    if (this.closed || this.state.paused || this.versionPauseRequested || this.accepting || this.cleanupFlight || this.versionFlight || this.versionTasks.size) return;
     const job = this.queue.jobs.find(item => {
       const source = this.state.descriptions[item.id];
       if (!source?.versionCandidate || !["completed", "unverified"].includes(item.status)) return false;
@@ -1197,6 +1199,8 @@ export class ApplicationEngine implements EngineClient {
     if (typeof retainedFile === "string" && Object.values(this.state.versionCleanups ?? {}).some(item => item.source.id === retainedFile))
       this.versionCloudKeeps.add(retainedFile);
     if (command === "pause") {
+      this.versionPauseRequested = true;
+      this.versionPauseGeneration++;
       for (const controller of this.mediaControllers.values()) controller.abort();
       for (const controller of this.versionTasks.values()) controller.abort();
     }
@@ -1206,7 +1210,16 @@ export class ApplicationEngine implements EngineClient {
       for (const [jobId, controller] of this.versionTasks) if (!ids || ids.includes(jobId)) controller.abort();
     }
     if (command === "checkRules") return this.track(this.run(command, args, requestId));
-    const operation = this.commands.catch(() => {}).then(() => this.run(command, args, requestId));
+    const resumeGeneration = command === "resume" ? this.versionPauseGeneration : undefined;
+    const operation = this.commands.catch(() => {}).then(async () => {
+      const result = await this.run(command, args, requestId);
+      if (resumeGeneration !== undefined && resumeGeneration === this.versionPauseGeneration) {
+        this.versionPauseRequested = false;
+        this.scheduleLibraryVersions();
+        this.scheduleVersionCleanup(this.now());
+      }
+      return result;
+    });
     this.commands = operation; return this.track(operation);
   }
   private async run(command: EngineCommand, args: unknown[], requestId?: string): Promise<unknown> {

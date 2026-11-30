@@ -23,7 +23,7 @@ async function setup(t, remote = false) {
   const sha1 = crypto.createHash('sha1').update(bytes).digest('hex');
   const files = new Map([1,2].map(id => [String(id), {id,parent_id:0,name:'Fixture.2024.mkv',size:Buffer.byteLength(bytes),file_type:'FILE',sha1,is_shared:false,updated_at:'2026-10-01T12:00:00.000Z'}]));
   const calls = { blobs: [], deletes: [], deleteTokens: [] };
-  let blockedGet;
+  let blockedGet, blockedList;
   function blockNextGet() {
     let enter, release;
     const entered = new Promise(resolve => { enter = resolve; });
@@ -32,10 +32,21 @@ async function setup(t, remote = false) {
     t.after(release);
     return {entered,release};
   }
+  function blockNextList() {
+    let enter, release;
+    const entered = new Promise(resolve => { enter = resolve; });
+    const resume = new Promise(resolve => { release = resolve; });
+    blockedList = {enter,resume};
+    t.after(release);
+    return {entered,release};
+  }
   const transport = async (input, init = {}) => {
     const u = new URL(input);
     if (u.pathname === '/account/info') return Response.json({status:'OK',info:{user_id:init.headers?.Authorization === 'Bearer switched-fixture' ? 67890 : 12345}});
-    if (u.pathname === '/files/list') return Response.json({status:'OK',files:[files.get('2')].filter(Boolean)});
+    if (u.pathname === '/files/list') {
+      if (blockedList) { const gate = blockedList; blockedList = undefined; gate.enter(); await gate.resume; }
+      return Response.json({status:'OK',files:[files.get('2')].filter(Boolean)});
+    }
     if (u.pathname === '/files/delete') {
       const fileId = new URLSearchParams(init.body).get('file_ids');
       calls.deletes.push(fileId); calls.deleteTokens.push(init.headers?.Authorization); files.delete(fileId);
@@ -84,7 +95,7 @@ async function setup(t, remote = false) {
     assert.equal(second.libraryVersion.cleanup.state,'scheduled');
     return {first:first.jobId, duplicate:duplicate.jobId, due:second.libraryVersion.cleanup.dueAt};
   }
-  return {target,calls,job,firstAndDuplicate,close,connect,blockNextGet, files, engine:()=>engine,client:()=>client,
+  return {target,calls,job,firstAndDuplicate,close,connect,blockNextGet,blockNextList, files, engine:()=>engine,client:()=>client,
     advance(ms){now = new Date(now.getTime()+ms);}};
 }
 for (const remote of [false,true]) test(`${remote ? 'Remote' : 'Local'} duplicate and delayed cleanup survive restart`, async t => {
@@ -189,4 +200,21 @@ test('a due file with missing or malformed file type is held despite other valid
       assert.equal(f.files.has('2'),true);
     });
   }
+});
+test('pause queued behind another command stops due cleanup before dispatch', async t => {
+  const f = await setup(t);
+  const result = await f.firstAndDuplicate();
+  const sourceGate = f.blockNextGet();
+  f.advance(week); await f.engine().tickSchedules(); await sourceGate.entered;
+  const listGate = f.blockNextList();
+  const listing = f.client().execute('listFiles',['0']); await listGate.entered;
+  const pausing = f.client().execute('pause');
+  try {
+    sourceGate.release();
+    await until(async()=> ['held','removed'].includes((await f.job(result.duplicate))?.libraryVersion?.cleanup?.state));
+    assert.equal((await f.job(result.duplicate)).libraryVersion.cleanup.state,'held');
+    assert.deepEqual(f.calls.deletes,[]);
+    assert.equal(f.files.has('2'),true);
+  } finally { listGate.release(); await listing; await pausing; }
+  assert.equal((await f.client().getSnapshot()).paused,true);
 });
