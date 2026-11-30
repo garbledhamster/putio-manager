@@ -416,8 +416,17 @@ for (const mode of ['local','remote']) test(`${mode}: dropped response body wait
 });
 for (const mode of ['local','remote']) test(`${mode}: stalled network body becomes a waiting retry`,async t=>{
  const runtime=require('./helpers/download-resilience-fixture.cjs').controlledRuntime();let entered;const ready=new Promise(r=>entered=r);let attempts=0;
- const f=await withEngine(t,mode,{downloadRuntime:runtime,file:{size:4},response:()=>{attempts++;return new Response(new ReadableStream({pull(){entered();return new Promise(()=>{});}}));}});
- await f.client.execute('downloadFile',['1',{}]);await ready;await new Promise(r=>setTimeout(r,50));runtime.advance(30000);let job;const end=Date.now()+3000;while(Date.now()<end){job=(await f.client.getSnapshot()).jobs[0];if(job?.status==='waiting')break;await new Promise(r=>setTimeout(r,10));}assert.equal(job.status,'waiting');assert.equal(attempts,1);
+ const f=await withEngine(t,mode,{downloadRuntime:runtime,file:{size:4},response:()=>{
+   attempts++;
+   // Pull only when the engine reads. Prefetch can start while the engine is still saving the partial.
+   return new Response(new ReadableStream({pull(){entered();return new Promise(()=>{});}}, {highWaterMark:0}));
+ }});
+ await f.client.execute('downloadFile',['1',{}]);
+ await ready;
+ assert.equal(runtime.nextDeadline(),runtime.now()+30000);
+ runtime.advance(30000);
+ assert.equal((await waiting(f.client)).status,'waiting');
+ assert.equal(attempts,1);
 });
 for (const mode of ['local','remote']) test(`${mode}: manual retry resets a waiting recovery and cancels its old wake`,async t=>{
  const runtime=require('./helpers/download-resilience-fixture.cjs').controlledRuntime();let attempts=0;const f=await withEngine(t,mode,{downloadRuntime:runtime,file:{size:4},response:()=>++attempts===1?new Response('',{status:503}):new Response('data')});
