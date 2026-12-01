@@ -18,3 +18,15 @@ compile([]);
 await mkdir('dist/ui', { recursive: true });
 await writeFile('dist/ui/user-messages.js', browserMessages);
 await import('./copy-assets.mts');
+
+// Embed the revision at build time so an archived desktop can identify itself offline.
+function gitValue(...args) {
+  const result = spawnSync('git', args, { encoding: 'utf8', windowsHide: true });
+  return result.status === 0 ? result.stdout.trim() : '';
+}
+const head = gitValue('rev-parse', '--verify', 'HEAD');
+const branch = process.env.GITHUB_REF_NAME || gitValue('branch', '--show-current');
+const clean = !gitValue('status', '--porcelain');
+const edition = branch === 'main' && clean ? 'Release' : 'Candidate';
+const revision = /^[a-f0-9]{40}$/.test(head) ? head.slice(0, 12) : 'unknown';
+await writeFile('dist/build-identity.json', JSON.stringify({ edition, build: clean ? revision : revision + ' (modified)' }));

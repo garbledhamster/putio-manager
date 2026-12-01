@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, promises as fs } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID, randomBytes, createCipheriv, createDecipheriv } from "node:crypto";
@@ -32,6 +32,17 @@ for (const stream of [process.stdout, process.stderr]) {
 }
 
 const smoke = process.argv.includes("--smoke-test");
+function getBuildIdentity() {
+  let edition = "Development", build = "unknown";
+  try {
+    const record = JSON.parse(readFileSync(path.join(__dirname, "../build-identity.json"), "utf8"));
+    if (["Candidate", "Release"].includes(record.edition) && /^(?:[0-9a-f]{12}|unknown)(?: \(modified\))?$/.test(record.build)) {
+      edition = record.edition;
+      build = record.build;
+    }
+  } catch { /* Source-only runs can predate a packaged build record. */ }
+  return { product: "Put.io Manager", version: app.getVersion(), edition, build };
+}
 const agentMode = process.argv.includes("--agent");
 const appUpdateMode=process.argv.includes('--app-update');
 const flushCliOutput=()=>new Promise<void>(resolve=>process.stdout.write('',()=>resolve()));
@@ -127,7 +138,7 @@ let local: ApplicationEngine | undefined;
 let retainedOwner: QuiescentEngineOwner | undefined;
 let unsubscribe: (() => void) | undefined;
 let mode: "local" | "remote" = "local";
-let config: { url: string; label: string; encryptedToken: string; mode: "local" | "remote" } = { url: "", label: "Remote", encryptedToken: "", mode: "local" };
+let config: { url: string; label: string; encryptedToken: string; mode: "local" | "remote" } = { url: "", label: "Remote Engine", encryptedToken: "", mode: "local" };
 let latest: Snapshot | undefined;
 let targetUpdates: Promise<unknown> = Promise.resolve();
 let targetGeneration = 0;
@@ -163,6 +174,17 @@ const credentials = smoke ? (() => {
   encrypt: (s: string) => safeStorage.encryptString(s),
   decrypt: (b: Buffer) => safeStorage.decryptString(b),
 };
+let desktopTooltips: boolean | undefined;
+const preferencePath = () => path.join(app.getPath("userData"), "desktop-preferences.json");
+async function saveDesktopTooltips(value: boolean) {
+  const temporary = preferencePath() + "." + randomUUID() + ".tmp";
+  try {
+    await fs.mkdir(app.getPath("userData"), { recursive: true });
+    await fs.writeFile(temporary, JSON.stringify({ showToolTips: value }), { mode: 0o600, flag: "wx" });
+    await fs.rename(temporary, preferencePath());
+    desktopTooltips = value;
+  } finally { await fs.rm(temporary, { force: true }).catch(() => {}); }
+}
 const configPath = () => path.join(app.getPath("userData"), "remote-client.json");
 async function saveConfig(value = config) {
   const file = configPath();
@@ -171,6 +193,11 @@ async function saveConfig(value = config) {
   await fs.rename(file + ".tmp", file);
 }
 async function loadConfig() {
+  try {
+    const preference = JSON.parse(await fs.readFile(preferencePath(), "utf8"));
+    if (typeof preference.showToolTips !== "boolean") throw new Error();
+    desktopTooltips = preference.showToolTips;
+  } catch (error: any) { if (error.code !== "ENOENT") throw new Error("Could not read desktop preferences."); }
   try {
     const data = JSON.parse(await fs.readFile(configPath(), "utf8"));
     if (typeof data.url !== "string" || typeof data.label !== "string" || typeof data.encryptedToken !== "string" || !["local", "remote"].includes(data.mode)) throw new Error();
@@ -183,10 +210,10 @@ function publish(value: Snapshot) {
   if (window && !window.isDestroyed()) window.webContents.send("state", value);
 }
 function decorated(value: EngineSnapshot): Snapshot {
-  return { ...value, mediaCredentialsEditable: value.mediaSupported === true && value.secureStorageAvailable && (mode === "local" || canSendMediaCredentials(config.url)), settings: { ...value.settings, autoStartApplication: integration.startupSupported && integration.getStartup() }, target: target("connected"), account: value.connection, roots: value.roots, paused: value.paused };
+  return { ...value, mediaCredentialsEditable: value.mediaSupported === true && value.secureStorageAvailable && (mode === "local" || canSendMediaCredentials(config.url)), settings: { ...value.settings, showToolTips: desktopTooltips ?? value.settings.showToolTips, autoStartApplication: integration.startupSupported && integration.getStartup() }, target: target("connected"), account: value.connection, roots: value.roots, paused: value.paused };
 }
 function unavailable(message: string): Snapshot {
-  return { settings: { ...defaultSettings }, hasToken: false, secureStorageAvailable: credentials.available(), rules: [], jobs: [], scanStatus: "unavailable", timeZone: "", nextRuleRuns: {}, target: target("error", message), roots: [] };
+  return { settings: { ...defaultSettings, showToolTips: desktopTooltips ?? defaultSettings.showToolTips, autoStartApplication: integration.startupSupported && integration.getStartup() }, hasToken: false, secureStorageAvailable: credentials.available(), rules: [], jobs: [], scanStatus: "unavailable", timeZone: "", nextRuleRuns: {}, target: target("error", message), roots: [] };
 }
 function bind(channel: string, handler: (...args: any[]) => unknown) {
   ipcMain.handle(channel, (event, ...args) => {
@@ -226,7 +253,13 @@ async function switchEngine(next: "local" | "remote") {
     }
     const selected = client;
     unsubscribe = selected.subscribe(s => { if (client === selected) publish(decorated(s)); }, e => { if (client === selected) publish(unavailable(e.message)); });
-    try { const s = await selected.getSnapshot(); if (client === selected) publish(decorated(s)); }
+    try {
+      const s = await selected.getSnapshot();
+      if (client === selected) {
+        if (desktopTooltips === undefined) await saveDesktopTooltips(s.settings.showToolTips);
+        publish(decorated(s));
+      }
+    }
     catch (e) { if (client === selected) publish(unavailable(e instanceof Error ? e.message : "Connection failed.")); }
   } catch (e) {
     if (e instanceof EngineStartupFailure) retainedOwner = e.owner;
@@ -257,7 +290,7 @@ async function configureRemote(input: {url: string; label: string; token?: strin
       if (!credentials.available()) throw new Error("Secure storage is unavailable; cannot save the client credential.");
       encryptedToken = credentials.encrypt(input.token).toString("base64");
     }
-    const nextConfig = { ...config, url: url.origin, label: input.label.trim() || "Remote", encryptedToken }; await saveConfig(nextConfig); targetGeneration++; config = nextConfig;
+    const nextConfig = { ...config, url: url.origin, label: input.label.trim() || "Remote Engine", encryptedToken }; await saveConfig(nextConfig); targetGeneration++; config = nextConfig;
     return { url: config.url, label: config.label, hasCredential: !!config.encryptedToken };
 }
 function bindHandlers() {
@@ -282,6 +315,7 @@ function bindHandlers() {
     if (folder !== null && !prompt.folders.has(folder)) throw new Error("Choose a put.io folder.");
     prompt.finish(folder);
   });
+  bind("getBuildIdentity", getBuildIdentity);
   bind("getDesktopIntegration", () => integrationStatus(integration));
   bind("setMagnetRegistration", (enabled: unknown) => { assertOperational();if (typeof enabled !== "boolean") throw new Error("Invalid magnet registration choice."); return setMagnet(integration, enabled); });
   bind("getRemoteConnection", () => ({ url: config.url, label: config.label, hasCredential: !!config.encryptedToken }));
@@ -317,6 +351,14 @@ function bindHandlers() {
     assertTarget(context);
     return result;
   });
+  for (const name of ["listExistingMedia", "previewExistingMedia", "applyExistingMedia", "getExistingMediaOperation", "verifyMediaProvider"] as const) {
+    bind(name, async (input: unknown) => {
+      const context = captureTarget();
+      const result = await context.engine.execute(name, [input]);
+      assertTarget(context);
+      return result;
+    });
+  }
   bind("openMediaProviderPage", async (provider: unknown) => {
     const url = mediaProviderPage(provider);
     if (!smoke) await shell.openExternal(url);
@@ -333,16 +375,24 @@ function bindHandlers() {
   });
   bind("saveSettings", async (patch: Partial<Settings> & {token?: string}) => {
     if (mode === "remote" && patch?.token) throw new Error("Use Connect with put.io to authorize the remote server.");
-    const context = captureTarget();
-    const { autoStartApplication, ...enginePatch } = patch;
+    if (!patch || typeof patch !== "object" || Array.isArray(patch)) throw new Error("Invalid settings.");
+    const { autoStartApplication, showToolTips, ...enginePatch } = patch;
+    if (showToolTips !== undefined && typeof showToolTips !== "boolean") throw new Error("Invalid tooltip preference.");
+    const context = Object.keys(enginePatch).length ? captureTarget() : undefined;
     const previousStartup = integration.startupSupported && integration.getStartup();
     if (autoStartApplication !== undefined) {
       if (typeof autoStartApplication !== "boolean") throw new Error("Invalid login startup setting.");
       setStartup(integration, autoStartApplication);
     }
     try {
-      const result = Object.keys(enginePatch).length ? await context.engine.execute("saveSettings", [enginePatch]) as EngineSnapshot : await context.engine.getSnapshot();
-      assertTarget(context); return decorated(result);
+      const result = context ? await context.engine.execute("saveSettings", [enginePatch]) as EngineSnapshot : undefined;
+      if (context) assertTarget(context);
+      if (showToolTips !== undefined) await saveDesktopTooltips(showToolTips);
+      const snapshot = result ? decorated(result) : { ...(latest ?? unavailable("Choose an engine.")) };
+      snapshot.settings = { ...snapshot.settings, showToolTips: desktopTooltips ?? snapshot.settings.showToolTips,
+        autoStartApplication: integration.startupSupported && integration.getStartup() };
+      publish(snapshot);
+      return snapshot;
     } catch (error) {
       if (autoStartApplication !== undefined) { try { setStartup(integration, previousStartup); } catch {} }
       throw error;
@@ -489,6 +539,9 @@ app.whenReady().then(async () => {
   const icon = nativeImage.createFromPath(path.join(__dirname, "../ui/branding/putio-manager.png"));
   if (icon.isEmpty()) throw new Error("Application icon is unavailable.");
   window = new BrowserWindow({ width: 892, height: 510, minWidth: 340, minHeight: 360, icon, ...(smoke ? { show: false } : {}), webPreferences: { preload: path.join(__dirname, "preload.js"), contextIsolation: true, sandbox: true, nodeIntegration: false, ...(smoke ? { backgroundThrottling: false } : {}) } });
+  const identity = getBuildIdentity();
+  window.setTitle(`${identity.product} ${identity.version} · ${identity.edition} · ${identity.build}`);
+  window.on("page-title-updated", event => event.preventDefault());
   if (smoke) window.on("show", () => { throw new Error("Smoke window became visible."); });
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   window.webContents.on("will-navigate", event => event.preventDefault());
@@ -521,7 +574,7 @@ app.whenReady().then(async () => {
   if (smoke) {
     const remoteDir = path.join(smokeDir, "remote-state"), rootDir = path.join(smokeDir, "remote-downloads");
     mkdirSync(rootDir, { recursive: true });
-    const remoteFixture = await createEngine({ stateDirectory: remoteDir, credentials, apiBase: fixtureBase, roots: [{ id: "fixture", label: "Fixture root", path: rootDir }], token: "fixture-token", label: "Fixture server" });
+    const remoteFixture = await createEngine({ stateDirectory: remoteDir, credentials, apiBase: fixtureBase, roots: [{ id: "fixture", label: "Fixture root", path: rootDir }], ...(process.argv.includes("--existing-media-only") ? {} : { token: "fixture-token" }), transport: mediaFixtureTransport, label: "Fixture server" });
     const fixtureToken = randomBytes(32).toString("base64url");
     const delayedFixture: EngineClient = {
       getSnapshot: async () => { await new Promise(resolve => setTimeout(resolve, 600)); return remoteFixture.getSnapshot(); },

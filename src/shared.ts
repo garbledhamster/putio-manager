@@ -1,3 +1,4 @@
+import type { ExistingMediaLocation, ExistingMediaListing, ExistingMediaPreviewInput, ExistingMediaPreview, ExistingMediaApply, ExistingMediaOperation } from "./existing-media";
 import type { LibraryCheck, LibraryVersionDecision } from "./library-version";
 import type { DesktopUpdateStatus } from "./desktop/update-types";
 import type { MediaEdit, MediaPreview, MediaProviderInput, MediaProviderName, MediaProviderReadiness, MediaResult, MediaRule } from "./media";
@@ -86,9 +87,12 @@ export interface DownloadJob {
   error?: string;
 }
 export interface Snapshot {
+  engine?: { id: string; label: string; protocolVersion: 2; epoch: string; revision: number };
   clearListsSupported?: boolean;
   fileMovesSupported?: boolean;
   mediaSupported?: boolean;
+  existingMediaSupported?: boolean;
+  providerVerificationSupported?: boolean;
   libraryVersionSupported?: boolean;
   libraryCheck?: LibraryCheck;
   mediaProviders?: MediaProviderReadiness;
@@ -114,6 +118,12 @@ export interface PutioBridge {
   cancelDesktopUpdate(): Promise<DesktopUpdateStatus>;
   onDesktopUpdateStatus(listener: (status: DesktopUpdateStatus) => void): () => void;
   getState(): Promise<Snapshot>;
+  listExistingMedia(input: ExistingMediaLocation): Promise<ExistingMediaListing>;
+  previewExistingMedia(input: ExistingMediaPreviewInput): Promise<ExistingMediaPreview>;
+  applyExistingMedia(input: ExistingMediaApply): Promise<ExistingMediaOperation>;
+  getExistingMediaOperation(operationId: string): Promise<ExistingMediaOperation | null>;
+  verifyMediaProvider(provider: MediaProviderName | "putio"): Promise<{ verified: boolean; message: string }>;
+  getBuildIdentity(): Promise<{ product: string; version: string; edition: string; build: string }>;
   connectAccount(): Promise<Snapshot>;
   getRemoteConnection(): Promise<{ url: string; label: string; hasCredential: boolean }>;
   configureRemote(config: { url: string; label: string; token?: string }): Promise<{ url: string; label: string; hasCredential: boolean }>;

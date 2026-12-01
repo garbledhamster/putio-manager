@@ -206,3 +206,30 @@ th[aria-sort="descending"] .column-grip::after { content: "↓"; }
   .provider-field { row-gap: 8px; }
   .provider-field > button { justify-self: start; }
 }
+
+/* Settings controls wrap without pushing the form beyond a phone viewport. */
+.provider-status { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-block: 8px; }
+.provider-status p { flex: 1 1 180px; margin: 0; }
+.provider-field > button { max-width: 100%; }
+@media (max-width: 700px) {
+  .subnav { flex-wrap: wrap; }
+  .subnav button { flex: 1 1 auto; }
+  .settings-content button { max-width: 100%; }
+}
+
+.existing-media { max-width: 70rem; padding: 1rem; overflow-wrap: anywhere; }
+.actions [hidden] { display: none !important; }
+.existing-media h1 { margin: 0 0 .3rem; }
+.existing-location { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin-block: 1rem; }
+.existing-location strong { flex: 1 1 14rem; min-width: 0; }
+.existing-list { list-style: none; padding: 0; display: grid; gap: .35rem; }
+.existing-list button { width: 100%; text-align: left; overflow-wrap: anywhere; }
+.existing-editor, .existing-recovery, .existing-preview { border: 1px solid var(--line); padding: 1rem; margin-block: 1rem; border-radius: .4rem; }
+.existing-editor { display: grid; gap: .65rem; }
+.existing-editor h2, .existing-editor p { margin: 0; }
+.existing-editor > label, .existing-editor fieldset label { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.existing-editor input:not([type=checkbox]), .existing-editor select { max-width: 100%; min-width: 0; flex: 1 1 15rem; }
+.existing-editor fieldset { display: flex; flex-wrap: wrap; gap: .6rem 1rem; min-width: 0; }
+.existing-editor > button, .existing-preview button { justify-self: start; }
+.existing-preview h4 { margin-bottom: .2rem; }
+@media (max-width: 480px) { .existing-media { padding: .65rem; } .existing-editor, .existing-recovery, .existing-preview { padding: .7rem; } .existing-editor > button { width: 100%; } }

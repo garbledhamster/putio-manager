@@ -123,15 +123,19 @@ export async function collectSubtitles(input: Input): Promise<Record<string, Sub
     let saved = 0;
     try {
       const pattern = new RegExp(`^${escapeRegex(base)}\\.${escapeRegex(language)}(?:\\.sdh)?(?:\\.Alternate [23])?\\.os-(\\d+)\\.srt$`, "i");
+      const compatible = new RegExp(`^${escapeRegex(base)}\\.${escapeRegex(language)}(?:\\.(?:sdh|cc|forced|alternate [23]))*(?:\\.os-\\d+)?\\.srt$`, "i");
       const ids = new Set<number>(), hashes = new Set<string>(); let quota = false;
       for (const name of await fs.readdir(dir)) {
         const match = name.match(pattern);
+        const recognized = compatible.test(name);
         const companion = name.toLowerCase().startsWith(`${base}.${language}.`.toLowerCase()) && name.toLowerCase().endsWith(".srt");
-        if (!match && !companion) continue;
+        if (!match && !companion && !recognized) continue;
         const target = path.join(dir, name), stat = await fs.lstat(target);
         if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_SUBTITLE) continue;
         const data = await fs.readFile(target); if (!validSrt(data)) continue;
-        hashes.add(digest(data)); if (match) { ids.add(Number(match[1])); saved++; }
+        const hash = digest(data);
+        if (recognized && !hashes.has(hash)) saved++;
+        hashes.add(hash); if (match) ids.add(Number(match[1]));
       }
       if (saved >= 3) { results[language] = { status: "complete", saved }; continue; }
       const providerLanguage = language.replace(/-[a-z]{2}$/, region => region.toUpperCase());

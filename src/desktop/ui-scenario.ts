@@ -172,9 +172,97 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
     if (red < 10 || red > 2100) throw new Error(`Heroicons mask did not visibly render (${red} red pixels).${lastCaptureFailure ? ` Last capture failure: ${lastCaptureFailure}.` : ""}`);
   };
   await waitFor(
-    "Boolean(window.putio && document.querySelector('#nav-settings') && document.querySelector('#setup-general'))",
+    "Boolean(window.putio && document.querySelector('#nav-settings') && document.querySelector('#settings-tab-connections'))",
     "startup state",
   );
+  if (process.argv.includes("--existing-media-only")) {
+    const other = new RemoteEngine(remote);
+    const runExisting = async (label: string) => {
+      fixtureStage = `existing-media-${label}`;
+      const root = await fs.realpath(await evaluate<string>("window.putio.getState().then(s => s.settings.downloadDirectory)"));
+      const video = path.join(root, "Harbor.Signal.2024.mkv");
+      const episode = path.join(root, "unusual-episode.mkv");
+      const rename = path.join(root, "rename-only.mkv");
+      const neighbor = path.join(root, "neighbor.txt");
+      await writeFile(video, "generated video fixture");
+      await writeFile(episode, "generated episode fixture");
+      await writeFile(rename, "generated rename fixture");
+      await writeFile(neighbor, "unchanged neighbor");
+      if (await evaluate<boolean>("window.putio.getState().then(s => s.hasToken || s.jobs.length > 0)")) throw new Error("Existing-media fixture must start signed out with zero history.");
+      await click("#nav-settings"); await click("#settings-tab-connections");
+      await input("#media-tmdb-token", "generated-metadata-key");
+      await input("#media-open-subtitles-key", "generated-subtitles-key");
+      await click("#media-save-providers");
+      await waitFor("window.putio.getState().then(s => s.mediaProviders?.metadata && s.mediaProviders?.subtitles)", "generated provider setup");
+      await click("#nav-media-manager");
+      await new Promise<void>(resolve => setTimeout(resolve, 1500));
+      if (!await evaluate<boolean>("Boolean(document.querySelector('[data-existing-path=\"Harbor.Signal.2024.mkv\"]'))")) throw new Error(`Generated media listing unavailable: ${await evaluate<string>("document.querySelector('#view')?.textContent || ''")}`);
+      for (const width of [340, 390, 1100]) {
+        await resizeContextViewport(width, 700);
+        await waitFor("document.documentElement.scrollWidth <= innerWidth + 1", "media manager fits viewport");
+        await capture(`existing-${label}-${width}`);
+      }
+      await click('[data-existing-path="Harbor.Signal.2024.mkv"]');
+      await waitFor("document.querySelector('#existing-identity option[value=\"0\"]')", "generated movie match");
+      await evaluate("(() => { const s = document.querySelector('#existing-identity'); s.value='0'; s.dispatchEvent(new Event('change', {bubbles:true})); })()");
+      await click("#existing-metadata");
+      await click("#existing-preview");
+      await waitFor("document.querySelector('#existing-apply') && !document.querySelector('#existing-apply').disabled", "metadata preview");
+      await click("#existing-apply");
+      await waitFor("document.querySelector('.existing-recovery')?.textContent.includes('complete')", "metadata operation receipt");
+      const nfo = await fs.readFile(path.join(root, "Harbor.Signal.2024.nfo"), "utf8");
+      if (!nfo.includes("833900") || await fs.readFile(video, "utf8") !== "generated video fixture" || await fs.readFile(neighbor, "utf8") !== "unchanged neighbor") throw new Error("Metadata publication changed unexpected fixture files or missed identity.");
+      await click("#existing-recover");
+      await waitFor("document.querySelector('.existing-recovery')?.textContent.includes('complete')", "receipt reconciled");
+      await click("#existing-dismiss");
+      await click("#existing-cancel");
+      await click('[data-existing-path="Harbor.Signal.2024.mkv"]');
+      await waitFor("document.querySelector('#existing-identity option[value=\"0\"]')", "subtitle identity");
+      await evaluate("(() => { const s = document.querySelector('#existing-identity'); s.value='0'; s.dispatchEvent(new Event('change', {bubbles:true})); })()");
+      await click("#existing-language-en"); await click("#existing-preview");
+      await waitFor("document.querySelector('#existing-apply') && !document.querySelector('#existing-apply').disabled", "subtitle-only preview");
+      await click("#existing-apply");
+      await waitFor("document.querySelector('.existing-recovery')?.textContent.includes('en:')", "subtitle result");
+      if (!await evaluate<boolean>("document.querySelector('.existing-recovery')?.textContent.includes('en: partial')")) throw new Error(`Generated subtitle failed: ${await evaluate<string>("document.querySelector('.existing-recovery')?.textContent || ''")}`);
+      const subtitle = await fs.readFile(path.join(root, "Harbor.Signal.2024.en.os-411.srt"), "utf8");
+      if (!subtitle.includes("Generated subtitle")) throw new Error("Generated subtitle was not published.");
+      await click("#existing-retry");
+      await waitFor("document.querySelector('.existing-recovery')?.textContent.includes('en: partial')", "partial subtitle retry");
+      if (await fs.readFile(path.join(root, "Harbor.Signal.2024.en.os-411.srt"), "utf8") !== subtitle) throw new Error("Subtitle retry changed an existing result.");
+      await click("#existing-dismiss");
+      await click("#existing-cancel");
+      await click('[data-existing-path="unusual-episode.mkv"]');
+      await input("#existing-query", "Signal Station");
+      await evaluate("(() => { const s = document.querySelector('#existing-kind'); s.value='episode'; s.dispatchEvent(new Event('change', {bubbles:true})); })()");
+      await input("#existing-season", "1"); await input("#existing-episode", "2"); await click("#existing-lookup");
+      await waitFor("document.querySelector('#existing-identity option[value=\"0\"]')", "explicit episode match");
+      await evaluate("(() => { const s = document.querySelector('#existing-identity'); s.value='0'; s.dispatchEvent(new Event('change', {bubbles:true})); })()");
+      await click("#existing-metadata"); await click("#existing-preview");
+      await waitFor("document.querySelector('#existing-apply') && !document.querySelector('#existing-apply').disabled", "episode metadata preview");
+      await click("#existing-apply");
+      await waitFor("document.querySelector('.existing-recovery')?.textContent.includes('complete')", "episode metadata receipt");
+      const episodeNfo = await fs.readFile(path.join(root, "unusual-episode.nfo"), "utf8");
+      if (!episodeNfo.includes("Signal Station") || !episodeNfo.includes("<episode>2</episode>")) throw new Error("Episode identity was not published.");
+      await click("#existing-dismiss");
+      await click("#existing-cancel");
+      await click('[data-existing-path="rename-only.mkv"]');
+      await input("#existing-destination", "renamed.mkv"); await click("#existing-preview");
+      await waitFor("document.querySelector('#existing-apply') && !document.querySelector('#existing-apply').disabled", "offline rename preview");
+      await click("#existing-apply"); await waitFor("document.querySelector('.existing-recovery')?.textContent.includes('complete')", "rename receipt");
+      if (await fs.readFile(path.join(root, "renamed.mkv"), "utf8") !== "generated rename fixture") throw new Error("Rename changed video bytes.");
+      await click("#existing-cancel");
+      if (await evaluate<boolean>("window.putio.getState().then(s => s.hasToken || s.jobs.length > 0)")) throw new Error("Existing-media action changed account or download history.");
+    };
+    try {
+      await runExisting("local");
+      await other.execute("selectDownloadRoot", ["fixture"]);
+      await evaluate(`window.putio.configureRemote(${JSON.stringify({ ...remote, label: "Generated Remote" })})`);
+      await evaluate("window.putio.selectEngine('remote')");
+      await waitFor("document.querySelector('#engine-status')?.textContent.includes('Remote · Online')", "authenticated Remote engine");
+      await runExisting("remote");
+    } finally { await other.close(); }
+    return;
+  }
   const exerciseMediaEditor = async () => {
     fixtureStage = "media-editor";
     await evaluate("window.putio.downloadFile('15', {deleteAfterDownload:false})");
@@ -264,7 +352,6 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
       document.querySelector('#media-open-subtitles-key').getBoundingClientRect().right) <= 1`;
   if (process.argv.includes("--media-only")) {
     fixtureStage = "media-packaged-setup";
-    await click("#setup-general");
     await click("#advanced-token summary");
     await input("#settings-token", "fixture-token");
     await click("#settings-save");
@@ -290,13 +377,13 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
     await exerciseLiveLibraryCheck("local");
     await exerciseMediaEditor();
     await click("#nav-settings");
-    await click("#settings-tab-downloads");
-    await evaluate(`document.querySelector("#media-tmdb-token").closest("details").querySelector("summary").click()`);
-    if (!await evaluate<boolean>(providerActionsAligned)) throw new Error("The provider key buttons do not align with their fields.");
+    await click("#settings-tab-local");
     if (!await evaluate<boolean>(inlineActionAligned("#settings-directory", "#settings-browse")) ||
         !await evaluate<boolean>(inlineActionAligned("#settings-staging-directory", "#settings-staging-browse"))) throw new Error("A Browse action does not align with its directory field.");
     await evaluate("document.querySelector('#settings-directory').scrollIntoView({block:'start'})");
     await capture("local-directory-actions");
+    await click("#settings-tab-connections");
+    if (!await evaluate<boolean>(providerActionsAligned)) throw new Error("The provider key buttons do not align with their fields.");
     await evaluate("document.querySelector('#media-provider-settings').scrollIntoView({block:'start'})");
     await capture("local-provider-settings");
     await click("#media-get-key-tmdb");
@@ -367,10 +454,10 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
       await waitFor("document.querySelector('#engine-status')?.textContent.includes('Remote · Online')", "authenticated Remote engine");
       await exerciseLiveLibraryCheck("remote");
       await click("#nav-settings");
-      await click("#settings-tab-downloads");
-      await evaluate("document.querySelector('#media-tmdb-token')?.closest('details')?.querySelector('summary')?.click()");
-      if (!await evaluate<boolean>(providerActionsAligned) ||
-          !await evaluate<boolean>(inlineActionAligned("#settings-root", "#settings-use-root"))) throw new Error("A Remote settings action does not align with its field.");
+      await click("#settings-tab-remote");
+      if (!await evaluate<boolean>(inlineActionAligned("#settings-root", "#settings-use-root"))) throw new Error("A Remote settings action does not align with its field.");
+      await click("#settings-tab-connections");
+      if (!await evaluate<boolean>(providerActionsAligned)) throw new Error("Provider actions do not align with their fields.");
       await waitFor("window.putio.getState().then(s => !s.mediaProviders?.metadata && !s.mediaProviders?.subtitles && s.mediaCredentialsEditable)", "Remote credential fields start empty");
       await click("#media-get-key-tmdb");
       await click("#media-get-key-openSubtitles");
@@ -378,10 +465,11 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
       await input("#media-open-subtitles-key", "fixture-remote-subtitle-key");
       await click("#media-save-providers");
       await waitFor("window.putio.getState().then(s => s.mediaProviders?.metadata && s.mediaProviders?.subtitles && !/fixture-remote-(metadata|subtitle)-key/.test(JSON.stringify(s)))", "Remote provider readiness without credential values");
-      await waitFor("document.querySelector('#media-provider-settings')?.open && [...document.querySelectorAll('#media-provider-settings p')].filter(p => p.textContent.includes('Credential saved')).length === 2", "visible provider readiness after save");
+      await waitFor("[...document.querySelectorAll('#media-provider-settings p')].filter(p => p.textContent.includes('Saved')).length === 2", "visible provider readiness after save");
       await evaluate("document.querySelector('#media-provider-settings').scrollIntoView({block:'start'})");
       await capture("remote-provider-settings");
-      await resizeContextViewport(400, 680);
+      for (const width of [340, 390]) {
+      await resizeContextViewport(width, 680);
       await evaluate("document.querySelector('#media-provider-settings').scrollIntoView({block:'start'})");
       await waitFor(`(() => {
         const pairs = [['#media-tmdb-token', '#media-get-key-tmdb'], ['#media-open-subtitles-key', '#media-get-key-openSubtitles']];
@@ -393,7 +481,8 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
       })()`, "provider actions stack under their own inputs at narrow width");
       await evaluate("document.querySelector('#media-get-key-openSubtitles').focus()");
       await waitFor("document.activeElement?.id === 'media-get-key-openSubtitles'", "keyboard focus on a narrow provider action");
-      await capture("remote-provider-settings-narrow");
+      await capture(`remote-provider-settings-${width}`);
+      }
     } finally { await other.close(); }
     return;
   }
@@ -407,7 +496,7 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
   // Desktop updates are independent of the generated Remote/account fixture.
   // The smoke updater checks a fake release and fails verification before any
   // engine shutdown, installer handoff or application restart can be attempted.
-  await click("#settings-tab-updates");
+  await click("#settings-tab-about");
   await click("#updates-check");
   await waitFor("Boolean(document.querySelector('#updates-install') && !document.querySelector('#updates-install').disabled)", "generated desktop update available");
   const updateFixture = await evaluate<any>("window.putio.getDesktopUpdateStatus()");
@@ -443,7 +532,7 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
   await checkLayout("default Files");
   await capture("files-default");
   await click("#nav-settings");
-  await click("#settings-tab-general");
+  await click("#settings-tab-connections");
   await waitFor(
     "document.querySelector('#connection-status')?.textContent.includes('Not connected')",
     "initial token status",
@@ -561,8 +650,8 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
   await click("#downloads-table-reset");
   await capture("downloads-columns-default");
   await click("#nav-settings");
-  await click("#settings-tab-general");
-  await click("#settings-tab-downloads");
+  await click("#settings-tab-connections");
+  await click("#settings-tab-local");
   await waitFor(
     "Boolean(document.querySelector('#settings-directory') && document.querySelector('#settings-parallel') && document.querySelector('#settings-interval'))",
     "download settings",
@@ -577,7 +666,7 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
   await click("#settings-delete-folders");
   await click("#settings-save");
   await waitFor(`window.putio.getState().then(s => s.settings.deleteSourceFolders && document.querySelector('#settings-delete-folders')?.checked && document.querySelector('#notice .message-text')?.textContent === 'Settings saved.')`, "folder cleanup setting saved and rendered");
-  await click("#settings-tab-interface");
+  await click("#settings-tab-desktop");
   await waitFor(
     "Boolean(document.querySelector('#settings-tooltips') && document.querySelector('#settings-autostart'))",
     "interface settings",
@@ -1105,8 +1194,8 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
   })()`);
   if (!incompleteLast) throw new Error("Downloads without a completion date must sort after dated downloads.");
   await click("#nav-settings");
-  await click("#settings-tab-general");
-  await click("#remote-details summary");
+  await click("#settings-tab-remote");
+  await waitFor("Boolean(document.querySelector('#remote-url'))", "Remote pairing controls");
   await input("#remote-url", remote.url);
   await input("#remote-label", "Demo server");
   await evaluate("document.querySelector('#remote-label').focus()");
@@ -1123,6 +1212,7 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
   await otherClient.execute("selectDownloadRoot", ["fixture"]);
   await otherClient.execute("saveSettings", [{ parallelDownloads: 3, autoDownloadInterval: 240, deleteAfterDownload: true }]);
   const remoteDirectory = (await otherClient.getSnapshot()).settings.downloadDirectory;
+  await click("#settings-tab-connections");
   await evaluate(`(() => { const select = document.querySelector('#settings-engine'); select.value = 'remote'; select.dispatchEvent(new Event('change', { bubbles: true })); })()`);
   await waitFor("document.querySelector('#engine-status')?.textContent.includes('Remote · Online')", "remote connection");
   const remoteMove = await evaluate<boolean>(`(async () => {
@@ -1135,13 +1225,14 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
   })()`);
   if (!remoteMove) throw new Error("Remote file move did not update the fixture listings.");
   await capture("general-remote-connected");
+  await click("#settings-tab-remote");
   if (!await evaluate<boolean>("Boolean(document.querySelector('#remote-details')?.open)")) {
     await click("#remote-details summary");
   }
   await input("#remote-token", "");
   await waitFor("document.querySelector('#remote-details')?.open && document.querySelector('#remote-token')?.value === ''", "blank credential in remote details");
   await documentationCapture("07-remote-connection");
-  await click("#settings-tab-downloads");
+  await click("#settings-tab-remote");
   await waitFor("Boolean(document.querySelector('#settings-root option[value=fixture]'))", "remote root");
   const remoteStage = await evaluate<boolean>(`(() => { const root = document.querySelector('#settings-staging-directory'); return !!root && root.readOnly && !document.querySelector('#settings-staging-browse') && !document.querySelector('#settings-stage-downloads').checked; })()`);
   if (!remoteStage) throw new Error("Remote staging root must be read-only and disabled by default.");
@@ -1167,16 +1258,16 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
     return pending;
   })()`);
   if (!staleRejected) throw new Error("Delayed remote snapshot was accepted after switching to Local.");
-  await click("#settings-tab-general");
+  await click("#settings-tab-connections");
   await evaluate(`(() => { const select = document.querySelector('#settings-engine'); select.value = 'remote'; select.dispatchEvent(new Event('change', { bubbles: true })); })()`);
   await waitFor("document.querySelector('#engine-status')?.textContent.includes('Remote · Online')", "remote reconnect");
-  await click("#settings-tab-downloads");
+  await click("#settings-tab-remote");
   await waitFor(`document.querySelector('#settings-parallel')?.value === '5' && document.querySelector('#settings-interval')?.value === '360' && document.querySelector('#settings-keep-after')?.checked`, "saved settings after remote reconnect");
-  await click("#settings-tab-general");
+  await click("#settings-tab-connections");
   await evaluate(`(() => { const select = document.querySelector('#settings-engine'); select.value = 'local'; select.dispatchEvent(new Event('change', { bubbles: true })); })()`);
   await waitFor("document.querySelector('#engine-status')?.textContent.includes('Local · Online')", "return to local");
   await waitFor("document.querySelector('#connection-status')?.textContent.includes('Connected')", "local account preserved");
-  await click("#settings-tab-downloads");
+  await click("#settings-tab-local");
   await waitFor(`document.querySelector('#settings-parallel')?.value === '1' && document.querySelector('#settings-interval')?.value === '60'`, "Local retains its own settings");
   const concurrentSelection = await evaluate<boolean>(`Promise.all([window.putio.selectEngine('remote'), window.putio.selectEngine('local')]).then(() => window.putio.getState()).then(s => s.target?.mode === 'local' && s.hasToken)`);
   if (!concurrentSelection) throw new Error("Concurrent engine selections did not retain the last requested target.");

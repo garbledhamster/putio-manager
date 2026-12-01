@@ -18,6 +18,12 @@ function send(res: ServerResponse, status: number, body: unknown) {
 function fail(res: ServerResponse, status: number, code: string, message: string) { send(res, status, { ok: false, error: { code, message } }); }
 function engineFailure(error: unknown): [number, string, string] {
   const message = error instanceof Error ? error.message : "";
+  if (["The library destination changed. Reconnect the original storage or choose a new destination in Settings.", "The selected library root is unavailable.", "Unsafe download root.", "Unsafe download directory."].includes(message))
+    return [409, "existing_storage", "The destination is unavailable. Reconnect its storage or repair the engine settings."];
+  if (["Preview expired; preview again.", "Choose a match from a current discovery preview."].includes(message))
+    return [409, "existing_stale", "The file or match changed. Open a new preview."];
+  if (["Resolve the destination conflicts before applying.", "Wait for the overlapping download or media edit to finish.", "Another media operation is active."].includes(message))
+    return [409, "existing_conflict", "The selected files are occupied. Review the preview and retry when available."];
   if (["Media preview is stale; preview again.", "Media file changed; preview again."].includes(message)) return [409, "media_stale", "Open Edit media again to refresh the preview."];
   if (["Media job is not available for editing.", "Media edit is paused.", "Media sidecars need review before renaming."].includes(message)) return [409, "media_unavailable", "This download cannot be edited in its current state."];
   if (["Invalid media edit.", "Invalid media match.", "Invalid media filename.", "Invalid media destination.", "Invalid subtitle languages.", "Choose a media match before searching for subtitles."].includes(message)) return [400, "media_input", "Check the media selection and filename."];

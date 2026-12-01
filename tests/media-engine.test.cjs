@@ -311,3 +311,36 @@ test('Windows state replacement retries sharing errors without losing the prior 
   saved=JSON.parse(await fs.readFile(statePath,'utf8'));assert.equal(saved.id,initial.id);assert.equal(saved.paused,true);
   const pending=JSON.parse(await fs.readFile(statePath+'.tmp','utf8'));assert.equal(pending.id,initial.id);assert.equal(pending.paused,false);
 });
+
+test('completed-download keep-name match writes the actual basename NFO', async t => {
+  const { createEngine } = require('../dist/engine/engine');
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'media-keep-name-')));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const target = path.join(root,'target'); await fs.mkdir(target);
+  const credentials = {available:()=>false,encrypt:()=>{throw Error('unexpected')},decrypt:()=>{throw Error('unexpected')}};
+  const json = value => new Response(JSON.stringify(value),{headers:{'Content-Type':'application/json'}});
+  const transport = async input => {
+    const url = new URL(input);
+    if (url.pathname === '/account/info') return json({status:'OK'});
+    if (url.pathname === '/files/1') return json({status:'OK',file:{id:1,parent_id:0,name:'Fixture.Movie.2020.release.mkv',size:4,file_type:'FILE'}});
+    if (url.pathname === '/files/1/url') return json({status:'OK',url:'http://fixture.test/bytes'});
+    if (url.pathname === '/bytes') return new Response('data');
+    if (url.pathname === '/3/search/movie') return json({results:[{id:345,title:'Fixture Movie',release_date:'2020-01-01'}]});
+    throw Error('unexpected request');
+  };
+  const engine = await createEngine({stateDirectory:path.join(root,'state'),credentials,token:'fixture',apiBase:'http://fixture.test/',transport,mediaProviders:{tmdbToken:'fixture'},roots:[{id:'root',label:'Root',path:target}]});
+  t.after(()=>engine.close());
+  await engine.execute('selectDownloadRoot',['root']);
+  const {jobId} = await engine.execute('downloadFile',['1']);
+  const deadline = Date.now()+5000;
+  while ((await engine.getSnapshot()).jobs[0].status !== 'completed') {
+    if (Date.now()>deadline) throw Error('download timeout');
+    await new Promise(resolve=>setTimeout(resolve,10));
+  }
+  const preview = await engine.execute('previewMedia',[jobId]);
+  assert.equal(preview.candidates.length,1);
+  const result = await engine.execute('applyMedia',[jobId,preview.token,{mode:'keep',candidate:0,languages:[]}]);
+  assert.equal(result.status,'ready');
+  assert.match(await fs.readFile(path.join(target,'Fixture.Movie.2020.release.nfo'),'utf8'),/<tmdbid>345<\/tmdbid>/);
+  assert.equal(await fs.readFile(path.join(target,'Fixture.Movie.2020.release.mkv'),'utf8'),'data');
+});

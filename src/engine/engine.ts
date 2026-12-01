@@ -1,6 +1,7 @@
 import { constants, promises as fs, realpathSync } from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import { checkMediaProvider } from "../core/provider-check";
 import { PutioApi, PutioRequestError } from "../core/api";
 import { connectDevice } from "../core/device-auth";
 import { DownloadQueue, DownloadRecovery, DownloadRuntime, downloadProcessInstance, recoverPublished, discardOwnedPartial, discardOwnedStage, releaseStageAnchor, releaseStagedAnchors, ensureSafeDirectory, pathIdentity, samePath } from "../core/downloads";
@@ -13,6 +14,7 @@ import { storageStatus } from "./storage";
 import { isMediaProviderInput, MediaEdit, MediaIdentity, MediaPreview, MediaProviderInput, MediaResult, MediaRule, isMediaRule, isMediaLanguage } from "../media";
 import { isMediaVideo, searchMedia, planMedia } from "../core/media-metadata";
 import { collectSubtitles } from "../core/media-subtitles";
+import { ExistingMediaManager, type ExistingMediaReceipt } from "../core/existing-media";
 import { verifyMediaFile, writeMediaNfo, companionProof } from "../core/media-files";
 import { captureLibraryFile, findLibraryCopy, verifyLibraryFile, type LibraryCopy, type TrustedLibraryCandidate } from "../core/library-version-detection";
 import { checkLibraryPlayback, compareLibraryVersions, fingerprintLibraryVideo, probeLibraryVideo, probeOriginalVideoPrefix, type LibraryVersionReason } from "../core/library-version-quality";
@@ -48,7 +50,8 @@ type Description = { versionProtection?: boolean; versionAccount?: string; versi
 type FolderCandidate = { jobId: string; folderId: string; description: Description };
 type Receipt = { fingerprint: string; jobId: string };
 type StagingProbe = { root: string; rootDev: string; rootIno: string; name: string; owned?: { dev: string; ino: string } };
-type State = { version: 1; dismissedLists?: Record<string, { downloads: string[]; transfers: string[] }>; versionCleanups?: Record<string, CleanupReceipt>; stagingProbe?: StagingProbe; id: string; paused: boolean; stagingNotice?: string; jobs: DownloadJob[]; descriptions: Record<string, Description>; receipts: Record<string, Receipt>; recovery?: Record<string, DownloadRecovery> };
+type LibraryRootIdentity = { path: string; dev: string; ino: string };
+type State = { version: 1; libraryRootIdentities?: LibraryRootIdentity[]; existingMediaReceipts?: Record<string, ExistingMediaReceipt>; dismissedLists?: Record<string, { downloads: string[]; transfers: string[] }>; versionCleanups?: Record<string, CleanupReceipt>; stagingProbe?: StagingProbe; id: string; paused: boolean; stagingNotice?: string; jobs: DownloadJob[]; descriptions: Record<string, Description>; receipts: Record<string, Receipt>; recovery?: Record<string, DownloadRecovery> };
 const id = (value: unknown): string => {
   if (typeof value !== "string" || !/^\d{1,20}$/.test(value)) throw new Error("Invalid remote ID.");
   return value;
@@ -91,6 +94,40 @@ export class ApplicationEngine implements EngineClient {
   private releaseLock?: () => Promise<void>;
   private closing?: Promise<void>;
   private mediaPreviews = new Map<string, { jobId: string; proof: string; preview: MediaPreview }>();
+  private existingMediaClaim?: string[];
+  private mediaPathsOverlap(paths: string[]): boolean {
+    if (!this.existingMediaClaim) return false;
+    return paths.some(candidate => this.existingMediaClaim!.some(claimed => {
+      if (samePath(candidate, claimed)) return true;
+      if (!samePath(path.dirname(candidate), path.dirname(claimed))) return false;
+      const a = path.parse(candidate).name.toLowerCase(), b = path.parse(claimed).name.toLowerCase();
+      return a === b || a.startsWith(`${b}.`) || b.startsWith(`${a}.`);
+    }));
+  }
+  private existingMedia = new ExistingMediaManager({
+    root: async id => {
+      const configured = this.roots.length ? this.roots.find(root => root.id === id)?.path : id === "local-download" ? this.store.settings.downloadDirectory : undefined;
+      if (!configured) throw new Error("The selected library root is unavailable.");
+      const directory = await this.validateDirectory(configured);
+      if (await this.rememberLibraryRoot(directory)) await this.persist();
+      return directory;
+    },
+    providers: () => this.mediaProviders(), fetcher: (...args) => (this.options.transport ?? fetch)(...args), signal: this.shutdownSignal.signal,
+    receipts: () => this.state.existingMediaReceipts ??= {}, persist: () => this.persist(),
+    claim: async paths => {
+      if (this.existingMediaClaim) throw new Error("Another media operation is active.");
+      this.existingMediaClaim = paths;
+      try {
+        await this.enqueueWrites.catch(() => {});
+        if (this.queue.jobs.some(job => {
+          const source = this.state.descriptions[job.id];
+          const involved = [job.destination, source?.mediaDestination, source?.versionCandidate?.original.path].filter((x): x is string => !!x);
+          return this.mediaPathsOverlap(involved) && (!["completed", "canceled", "failed", "interrupted", "skipped"].includes(job.status) || this.mediaFlights.has(job.id) || this.versionTasks.has(job.id));
+        })) throw new Error("Wait for the overlapping download or media edit to finish.");
+      } catch (error) { this.existingMediaClaim = undefined; throw error; }
+      return () => { this.existingMediaClaim = undefined; this.scheduleAutomaticMedia(); this.scheduleLibraryVersions(); };
+    },
+  });
   private mediaFlights = new Set<string>();
   private mediaControllers = new Map<string, AbortController>();
   private mediaTasks = new Map<string, Promise<unknown>>();
@@ -189,6 +226,13 @@ export class ApplicationEngine implements EngineClient {
       }
     } else {
       for (const dir of [engine.store.settings.downloadDirectory, ...engine.store.rules.map(r => r.downloadDirectory)].filter(Boolean)) await engine.validateDirectory(dir);
+    }
+    // Older profiles have no volume identity yet. Capture available destinations during upgrade.
+    const destinations = engine.roots.length ? engine.roots.map(root => root.path) : [engine.store.settings.downloadDirectory];
+    for (const directory of destinations.filter(Boolean)) {
+      if (engine.state.libraryRootIdentities?.some(root => samePath(root.path, directory))) continue;
+      try { await engine.rememberLibraryRoot(directory); }
+      catch { /* An offline destination remains unavailable until it can be verified. */ }
     }
     engine.state.recovery ??= {};
     engine.queue.recovery = engine.state.recovery;
@@ -332,6 +376,20 @@ export class ApplicationEngine implements EngineClient {
   private ensureOpen() { if (this.closed) throw new Error("Engine is closed."); }
   private track<T>(work: Promise<T>): Promise<T> { this.pending.add(work); void work.then(() => this.pending.delete(work), () => this.pending.delete(work)); return work; }
   allowDirectory(dir: string) { if (this.roots.length || !path.isAbsolute(dir)) throw new Error("Directory selection is unavailable."); const resolved = path.resolve(dir); const canonical = realpathSync.native(resolved); this.allowed.set(pathIdentity(resolved), canonical); this.allowed.set(pathIdentity(canonical), canonical); }
+  private async rememberLibraryRoot(directory: string): Promise<boolean> {
+    const current = await fs.lstat(directory, { bigint: true });
+    if (!current.isDirectory() || current.isSymbolicLink() || !samePath(await fs.realpath(directory), directory))
+      throw new Error("The selected library folder is unavailable.");
+    const roots = this.state.libraryRootIdentities ??= [];
+    const saved = roots.find(root => samePath(root.path, directory));
+    if (saved) {
+      if (saved.dev !== String(current.dev) || saved.ino !== String(current.ino))
+        throw new Error("The library destination changed. Reconnect the original storage or choose a new destination in Settings.");
+      return false;
+    }
+    roots.push({ path: directory, dev: String(current.dev), ino: String(current.ino) });
+    return true;
+  }
   private async validateDirectory(value: unknown): Promise<string> {
     if (typeof value !== "string" || !path.isAbsolute(value)) throw new Error("Choose an allowed download directory.");
     const dir = path.resolve(value);
@@ -747,6 +805,7 @@ export class ApplicationEngine implements EngineClient {
     const job = this.queue.jobs.find(item => {
       const source = this.state.descriptions[item.id];
       if (!source?.versionCandidate || !["completed", "unverified"].includes(item.status)) return false;
+      if (this.mediaPathsOverlap([item.destination, source.versionCandidate.original.path])) return false;
       const phase = source.versionReplacement?.phase;
       const interrupted = !!phase && !["installed", "restored"].includes(phase);
       return item.libraryVersion?.state === "checking" || (interrupted && !this.versionRecovered.has(item.id));
@@ -950,6 +1009,7 @@ export class ApplicationEngine implements EngineClient {
   private enqueue(d: Description, receipt?: { requestId: string; fingerprint: string }, explicit = false): Promise<string> {
     const operation = this.enqueueWrites.catch(() => {}).then(async () => {
       this.ensureOpen();
+      if (this.mediaPathsOverlap([path.join(d.dir,safeName(d.file.name)), ...(d.mediaDestination ? [d.mediaDestination] : [])])) throw new Error("An overlapping media operation is active; try again after it finishes.");
       const originalRoot = d.root;
       const relative = path.relative(originalRoot, d.dir);
       if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new Error("Download directory is outside its selected root.");
@@ -1233,7 +1293,7 @@ export class ApplicationEngine implements EngineClient {
     try { await this.persist(); } catch (error) { if (previous) all[key] = previous; else delete all[key]; throw error; }
     this.emit();
   }
-  private snapshot(): EngineSnapshot { const providers = this.mediaProviders(); const dismissedIds = new Set(this.dismissed()?.downloads); return { clearListsSupported: true, mediaSupported: true, libraryVersionSupported: true, libraryCheck: this.libraryCheck, mediaProviders: { metadata: !!providers.tmdbToken, subtitles: !!providers.openSubtitlesKey }, fileMovesSupported: true, settings: { ...this.store.settings }, hasToken: !!this.store.token, secureStorageAvailable: this.options.credentials.available(), rules: structuredClone(this.store.rules), jobs: this.queue.jobs.map(job => { const copy = structuredClone(job); delete copy.cleanupPending; const source = this.state.descriptions[job.id]; copy.mediaEligible = !!source && !source.zip && !source.versionCandidate && !copy.libraryVersion && isMediaVideo(source.file.name); if (source?.versionReplacement?.phase === "installed" && source.versionReplacement.installed) copy.destination = source.versionReplacement.installed.path; if (source?.versionReplacement?.phase === "restored") copy.destination = source.versionReplacement.original.path; const cloud = source?.versionCleanupKey && this.state.versionCleanups?.[source.versionCleanupKey]; if (cloud && copy.libraryVersion) copy.libraryVersion.cleanup = this.versionCleanupDisplay(cloud); const record = this.state.recovery?.[job.id]; if (!this.closed && job.status === "completed" && record?.intent === "run" && record.cleanup?.step === "folder" && ["not-started", "in-flight"].includes(record.cleanup.phase) && [...this.folderCandidates.values()].some(candidate => candidate.jobId === job.id)) copy.cleanupPending = true; return copy; }).filter(job => !dismissedIds.has(job.id) || !this.dismissibleDownload(job)), scanStatus: this.scanStatus, stagingNotice: this.state.stagingNotice, engine: { id: this.state.id, label: this.options.label ?? "Local", protocolVersion: 2, epoch: this.epoch, revision: this.revision }, connection: { ...this.connection }, paused: this.state.paused, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, nextRuleRuns: Object.fromEntries(Object.entries(this.nextRuns).map(([key, value]) => [key, new Date(value).toISOString()])), roots: this.roots.map(({ id, label }) => ({ id, label })) }; }
+  private snapshot(): EngineSnapshot { const providers = this.mediaProviders(); const dismissedIds = new Set(this.dismissed()?.downloads); return { existingMediaSupported: true, providerVerificationSupported: true, clearListsSupported: true, mediaSupported: true, libraryVersionSupported: true, libraryCheck: this.libraryCheck, mediaProviders: { metadata: !!providers.tmdbToken, subtitles: !!providers.openSubtitlesKey }, fileMovesSupported: true, settings: { ...this.store.settings }, hasToken: !!this.store.token, secureStorageAvailable: this.options.credentials.available(), rules: structuredClone(this.store.rules), jobs: this.queue.jobs.map(job => { const copy = structuredClone(job); delete copy.cleanupPending; const source = this.state.descriptions[job.id]; copy.mediaEligible = !!source && !source.zip && !source.versionCandidate && !copy.libraryVersion && isMediaVideo(source.file.name); if (source?.versionReplacement?.phase === "installed" && source.versionReplacement.installed) copy.destination = source.versionReplacement.installed.path; if (source?.versionReplacement?.phase === "restored") copy.destination = source.versionReplacement.original.path; const cloud = source?.versionCleanupKey && this.state.versionCleanups?.[source.versionCleanupKey]; if (cloud && copy.libraryVersion) copy.libraryVersion.cleanup = this.versionCleanupDisplay(cloud); const record = this.state.recovery?.[job.id]; if (!this.closed && job.status === "completed" && record?.intent === "run" && record.cleanup?.step === "folder" && ["not-started", "in-flight"].includes(record.cleanup.phase) && [...this.folderCandidates.values()].some(candidate => candidate.jobId === job.id)) copy.cleanupPending = true; return copy; }).filter(job => !dismissedIds.has(job.id) || !this.dismissibleDownload(job)), scanStatus: this.scanStatus, stagingNotice: this.state.stagingNotice, engine: { id: this.state.id, label: this.options.label ?? "Local", protocolVersion: 2, epoch: this.epoch, revision: this.revision }, connection: { ...this.connection }, paused: this.state.paused, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, nextRuleRuns: Object.fromEntries(Object.entries(this.nextRuns).map(([key, value]) => [key, new Date(value).toISOString()])), roots: this.roots.map(({ id, label }) => ({ id, label })) }; }
   async getSnapshot() { return this.snapshot(); }
   subscribe(listener: (snapshot: EngineSnapshot) => void, _onError?: (error: Error) => void) { this.listeners.add(listener); listener(this.snapshot()); return () => { this.listeners.delete(listener); }; }
   private now() { return (this.options.now ?? (() => new Date()))().getTime(); }
@@ -1317,6 +1377,18 @@ export class ApplicationEngine implements EngineClient {
         const staging = this.stagingRoot || this.store.settings.stagingDirectory;
         if (staging) locations.push({ id: "staging", kind: "staging", path: staging });
         return storageStatus(locations);
+      }
+      case "verifyMediaProvider": {
+        if (args.length !== 1) throw new Error("Choose a supported provider.");
+        if (a === "putio") {
+          if (!this.store.token) return { verified: false, message: "Connect put.io on this engine first." };
+          try {
+            const verified = !!await this.api.accountIdentity(AbortSignal.any([this.shutdownSignal.signal, AbortSignal.timeout(10000)]));
+            return { verified, message: verified ? "Connection verified." : "Could not verify the put.io account." };
+          } catch { return { verified: false, message: "Could not verify put.io. Check the connection and try again." }; }
+        }
+        if (a !== "tmdb" && a !== "openSubtitles") throw new Error("Choose a supported provider.");
+        return checkMediaProvider(a, this.mediaProviders(), this.options.transport ?? fetch, this.shutdownSignal.signal);
       }
       case "listFiles": return this.api.listFiles(id(a));
       case "moveFile": return this.api.moveFile(id(a), id(b));
@@ -1417,6 +1489,10 @@ export class ApplicationEngine implements EngineClient {
       }
       case "reviewLibraryVersion": return this.reviewLibraryVersion(a, b);
       case "previewMedia": return this.previewMedia(a);
+      case "listExistingMedia": return this.existingMedia.list(a);
+      case "previewExistingMedia": return this.existingMedia.preview(a);
+      case "applyExistingMedia": return this.existingMedia.apply(a);
+      case "getExistingMediaOperation": return this.existingMedia.get(a);
       case "applyMedia": return this.applyMedia(a, b, args[2]);
       case "retryMediaSubtitles": return this.retryMediaSubtitles(a, b);
       case "saveMediaProviders": return this.saveMediaProviders(a);
@@ -1436,7 +1512,10 @@ export class ApplicationEngine implements EngineClient {
     for (const [key, value] of Object.entries(input)) {
       switch (key) {
         case "token": if (typeof value !== "string" || value.length > 4096) throw new Error("Invalid token."); token = value.trim(); break;
-        case "downloadDirectory": next.downloadDirectory = await this.validateDirectory(value); break;
+        case "downloadDirectory":
+          next.downloadDirectory = await this.validateDirectory(value);
+          if (!this.roots.length && await this.rememberLibraryRoot(next.downloadDirectory)) await this.persist();
+          break;
         case "stagingDirectory": {
           if (value === "") { if (this.roots.length && this.stagingRoot) throw new Error("Staging directory must match the configured server directory."); next.stagingDirectory = ""; break; }
           if (this.roots.length) {
@@ -1519,7 +1598,13 @@ export class ApplicationEngine implements EngineClient {
     if (index < 0 || JSON.stringify(previous[index].schedule) !== JSON.stringify(rule.schedule)) this.nextRuns[rule.id] = this.nextRun(rule, this.now());
     this.emit();
   }
-  private mediaProviders(): MediaProviderInput { return { ...this.options.mediaProviders, ...this.store.mediaProviders }; }
+  private mediaProviders(): MediaProviderInput {
+    const saved = this.store.mediaProviders;
+    return {
+      tmdbToken: saved.tmdbToken || this.options.mediaProviders?.tmdbToken,
+      openSubtitlesKey: saved.openSubtitlesKey || this.options.mediaProviders?.openSubtitlesKey,
+    };
+  }
   private languages(value: unknown): string[] {
     if (!Array.isArray(value) || value.length > 10 || value.some(item => !isMediaLanguage(item)) || new Set(value).size !== value.length) throw new Error("Invalid subtitle languages.");
     return [...value];
@@ -1613,9 +1698,8 @@ export class ApplicationEngine implements EngineClient {
     let result: MediaResult = { status: "ready", ...(identity ? { identity } : {}), ...(previousSubtitles ? { subtitles: previousSubtitles } : {}) };
     if (identity) try {
       const plan = planMedia(root, description.file.name, identity);
-      const items = samePath(plan.destination, destination) ? plan.nfo : edit.mode === "rename" || edit.mode === "match"
-        ? [{ path: path.join(path.dirname(destination), `${path.parse(destination).name}.nfo`), contents: plan.nfo.at(-1)!.contents }]
-        : [];
+      const items = samePath(plan.destination, destination) ? plan.nfo
+        : [{ path: path.join(path.dirname(destination), `${path.parse(destination).name}.nfo`), contents: plan.nfo.at(-1)!.contents }];
       await writeMediaNfo(root, items, async () => { await verifyMediaFile(root, destination, record); });
     } catch { result = { status: "needs-review", identity, message: "Metadata could not be saved without replacing an existing file." }; }
     if (identity && languages.length) result.subtitles = { ...previousSubtitles, ...await this.collectMedia(job, description, identity, languages, root) };
@@ -1711,6 +1795,9 @@ export class ApplicationEngine implements EngineClient {
     for (const job of this.queue.jobs) {
       const d = this.state.descriptions[job.id];
       if (job.status !== "completed" || job.media?.status !== "pending" || !d?.mediaIdentity || d.mediaCanceled || this.mediaFlights.has(job.id) || this.state.paused || this.state.recovery?.[job.id]?.cleanup?.phase === "in-flight" || [...this.folderCandidates.values()].some(item => item.jobId === job.id)) continue;
+      let plannedPaths = [job.destination];
+      try { plannedPaths = plannedPaths.concat(planMedia(d.root, d.file.name, d.mediaIdentity).nfo.map(item => item.path)); } catch { /* Existing media handling reports invalid plans. */ }
+      if (this.mediaPathsOverlap(plannedPaths)) continue;
       this.mediaFlights.add(job.id);
       const controller = new AbortController(); this.mediaControllers.set(job.id, controller);
       const work = (async () => {

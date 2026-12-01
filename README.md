@@ -8,7 +8,7 @@ The desktop app runs on Windows, macOS and Linux. A separate headless engine can
 
 ## Download
 
-Choose your operating system and processor. Use an installed Windows app, a macOS app bundle or a Linux AppImage for desktop updates from **Settings → Updates**.
+Choose your operating system and processor. Use an installed Windows app, a macOS app bundle or a Linux AppImage for desktop updates from **Settings → About**.
 
 | Desktop edition | Most Intel / AMD computers | ARM computers |
 | --- | --- | --- |
@@ -137,14 +137,20 @@ Use the AppImage itself for desktop updates. The updater checks the new file, pr
 
 For a server without a display, use the Linux portable archive and [Linux remote server](#linux-remote-server). An AppImage is not the headless service package.
 
+### Manage a file already on disk
+
+Open **Media Manager** and choose an existing video in the selected engine’s destination. You can do this with an empty download history and while signed out of put.io. Use **Destination settings** to configure storage. Browsing a folder keeps the Downloader destination in place.
+
+Choose a matching movie or search for a show and episode. Keep the current filename to write an adjacent NFO, choose subtitle languages, or edit the proposed relative path for a rename. Review **Preview changes**, then select **Apply changes**. After a disconnect, reconnect to the same engine and check the saved operation before retrying. Configure and test TMDB and OpenSubtitles on **Settings → Connections**.
+
 ### Link your account and choose a destination
 
-1. Open **Settings → General** and choose **Local** for downloads on this computer. For a prepared server, use [Remote connection steps](#connect-the-desktop-through-ssh) instead.
+1. Open **Settings → Connections** and choose **Local** for downloads on this computer. For a prepared server, use [Remote connection steps](#connect-the-desktop-through-ssh) instead.
 2. Click **Connect with put.io**. Sign in to put.io in the browser and approve the connection. Return to the app and wait for the put.io indicator to show **Connected**.
 3. Account authorization belongs to the selected engine. Reconnect with the same control if authorization expires. The app uses operating-system secure storage when available; if the screen says the connection lasts only until the engine stops, reconnect after restarting or configure a supported secure-storage backend.
-4. Open **Settings → Downloads**. In Local mode click **Browse**, choose an existing destination, and click **Save settings**. In Remote mode select an allowed **Download root** and click **Use root**.
+4. Open **Settings → Local Engine** or **Settings → Remote Engine**. In Local mode click **Browse**, choose an existing destination, and click **Save settings**. In Remote mode select an allowed **Download root** and click **Use root**.
 5. For the first download, select **Don't delete files from Put.io**. Leave **Delete source folders when only excluded files remain** and **Use temporary storage before copying to the download folder** unchecked. Save settings. You can configure [staging](#optional-staging-before-delivery) after the first direct download works.
-6. **Settings → Setup** links back to the account and destination controls whenever you need to revisit them.
+6. Return to **Connections** to check a provider. Open **About** to see the running desktop build and check for updates.
 
 The optional manual-token disclosure is an advanced alternative to browser linking. Enter only a token you obtained for your own account. Never paste a token into an issue, screenshot, command argument or shared log.
 
@@ -281,9 +287,9 @@ Open the displayed **put.io** authorization link in your browser and approve the
    ```
 
    This command deliberately displays a secret. Use your own trusted terminal; never record, screenshot or paste its output into chat/issues. Copy it directly into the app's masked client-credential field. Do not copy `credential-key`, which is not a desktop connection token. Clear your clipboard after pasting and close the private terminal when finished.
-4. In the desktop app open **Settings → General → Remote connection details**. Enter server address **`http://127.0.0.1:15173`**, an optional friendly name such as **My download server**, and that client credential. Click **Save remote connection**.
+4. In the desktop app open **Settings → Remote Engine → Remote connection details**. Enter server address **`http://127.0.0.1:15173`**, an optional friendly name such as **My download server**, and that client credential. Click **Save remote connection**.
 5. Choose **Engine → Remote**. Wait for **Remote · Online** and the put.io connected indicator. If you have not linked put.io, click **Connect with put.io** and approve it in the browser.
-6. Open **Settings → Downloads**, choose **Download root → Downloads**, and click **Use root**. Read the **Remote server download directory** path: it belongs to the server, not the desktop. Keep source deletion off and save settings for the first copy.
+6. Open **Settings → Remote Engine**, choose **Download root → Downloads**, and click **Use root**. Read the **Remote server download directory** path: it belongs to the server, not the desktop. Keep source deletion off and save settings for the first copy.
 7. Run [the first-download check](#make-your-first-download). Close the desktop only after you understand that the **server service continues its queued and scheduled work**. Closing the SSH tunnel disconnects the desktop; it does not stop the server's engine.
 
 Keep both desktop and server on compatible **Remote protocol version 2** software. An older engine is rejected before commands are sent. If port `15173` is already used on the desktop, choose another unused local port and change the desktop server address to match. The server port remains `5173` unless you changed its configuration.
@@ -373,7 +379,7 @@ In **Downloads**, **Transfers** and **Auto Downloads**, drag a heading to reorde
 3. Paste a supported source link you are authorized to use, review its destination, and submit.
 4. Refresh **Transfers** to follow put.io's progress. Cancel a selected transfer when needed.
 
-A finished transfer means the source reached put.io. Use a manual download or an automatic rule to copy it from put.io to your computer/server. Incoming magnet-link handling can be registered in **Settings → Interface** where supported; incoming links use your currently selected engine. Registration is optional.
+A finished transfer means the source reached put.io. Use a manual download or an automatic rule to copy it from put.io to your computer/server. Incoming magnet-link handling can be registered in **Settings → Desktop** where supported; incoming links use your currently selected engine. Registration is optional.
 
 ### Automatic-download rules
 
@@ -390,7 +396,7 @@ The engine avoids duplicate active work for the same source/destination. Keep hi
 
 ### Speed, parallelism and per-job choices
 
-**Settings → Downloads** controls the maximum concurrent downloads, global automatic-download interval, default source handling and **Engine-wide download speed limit (KB/s; 0 = unlimited)**.
+The **Local Engine** and **Remote Engine** pages in Settings control the maximum concurrent downloads, global automatic-download interval, default source handling and **Engine-wide download speed limit (KB/s; 0 = unlimited)**.
 
 Rules and file/ZIP download dialogs can **Use global** or override the source-file and folder-cleanup choices. A blank job/rule speed limit inherits the global default; `0` is an explicit unlimited job limit. The engine-wide aggregate speed limit still caps concurrent traffic. Review the **Effective** summary to see the actual inherited choices before queuing.
 
@@ -407,7 +413,7 @@ put.io → private staging area on the engine host → destination copy → veri
 Use it when you want the network download to land on engine-local storage before the engine copies it to another destination. It needs room for retained staged bytes and the destination copy. It does not copy Remote downloads onto your desktop.
 
 1. Choose an existing, private **engine-local** staging directory outside your media library. Use a local filesystem with the file and hard-link operations the app requires; Windows UNC shares are rejected for staging. Keep other users and applications out of this working area. On Windows, protect the chosen directory with its filesystem ACL; downloaded staging bytes are not an encrypted archive.
-2. In **Settings → Downloads**, review **Temporary folder on the download host**. In Local mode use its **Browse** control. In Remote mode an administrator must [configure the server path](#optional-staging-on-the-linux-server); the desktop cannot replace that path.
+2. On the selected engine’s Settings page, review **Temporary folder on the download host**. In Local mode use its **Browse** control. In Remote mode an administrator must [configure the server path](#optional-staging-on-the-linux-server); the desktop cannot replace that path.
 3. Set **Staging budget (GiB)** and **Free-space reserve (GiB)**. Defaults are **20 GiB** for retained staging data and **10 GiB** of free-space reserve. The budget must be positive; the reserve can be zero. Leave enough real space on both staging and destination volumes. The engine checks reservations and can stop with a capacity message rather than overfill the available space.
 4. Check **Use temporary storage before copying to the download folder** and click **Save settings**. “Locally” means the selected engine host. Confirm the selected Local/Remote indicator and path before queuing a job.
 5. Start a new small download with source deletion off. Follow **Downloads** through network transfer, **Copying**, **Verifying destination** and its final status. Check the destination file before enabling cleanup.
@@ -420,7 +426,7 @@ The engine verifies the destination copy against the staged bytes before publica
 
 Enable cleanup only after a successful copy has reached the right destination and, when relevant, your library can read it.
 
-1. In **Settings → Downloads**, choose **Delete files from Put.io** to make successful source-file cleanup the default, or set deletion for an individual rule/download instead. Click **Save settings**.
+1. On the selected engine’s Settings page, choose **Delete files from Put.io** to make successful source-file cleanup the default, or set deletion for an individual rule/download instead. Click **Save settings**.
 2. For a specific rule or manual file/ZIP download, choose **Use global**, **Delete**, or **Keep**. Read the effective summary. Keep overrides deletion for that job.
 3. A source is eligible for deletion only after verified destination publication and the required source checks. **Downloaded - not verified**, source changes and unresolved recovery guards retain the source. ZIP cleanup also requires verified source-content eligibility. A completed download with a cleanup error remains a completed local copy with a separate warning.
 4. Refresh **Files** to confirm the intended source disappeared. Verify the destination remains usable. If provider cleanup failed or is uncertain, inspect before taking a separate action.
@@ -431,7 +437,7 @@ For a ZIP, source cleanup applies to the **selected put.io source**, not merely 
 
 ### Interface and startup
 
-**Settings → Interface** controls tooltips, supported desktop login startup and optional magnet registration. Save changed settings. Desktop login startup is supported through native Windows/macOS controls; Linux desktop login startup is explicitly unsupported. Linux headless reboot startup comes from the systemd service, not this desktop checkbox. Tray behavior depends on the desktop environment.
+**Settings → Desktop** controls tooltips, supported desktop login startup and optional magnet registration. Save changed settings. Desktop login startup is supported through native Windows/macOS controls; Linux desktop login startup is explicitly unsupported. Linux headless reboot startup comes from the systemd service, not this desktop checkbox. Tray behavior depends on the desktop environment.
 
 When the system tray is available, minimizing or closing the window hides it while the desktop process keeps running. Use the tray's **Show** action or double-click its icon to restore the window. Choose **Quit** in the tray when you intend to exit the desktop process. Closing the window is not the same as quitting.
 
@@ -484,9 +490,9 @@ Select the subtitle languages you want. Each language gets up to three distinct 
 
 **Provider setup on the download engine**
 
-- Local or tunneled Remote. Open **Settings → Downloads → Media cleanup providers**. **Get TMDB token** opens TMDB’s API settings. **Get OpenSubtitles key** opens its API Consumers page. Paste the values into the password fields and save them on the selected download engine. [TMDB API access](https://developer.themoviedb.org/docs/authentication-application) · [OpenSubtitles.com API](https://ai.opensubtitles.com/api-docs)
+- Local or tunneled Remote. Open **Settings → Connections**. **Get TMDB token** opens TMDB’s API settings. **Get OpenSubtitles key** opens its API Consumers page. Paste the values into the password fields and save them on the selected download engine. [TMDB API access](https://developer.themoviedb.org/docs/authentication-application) · [OpenSubtitles.com API](https://ai.opensubtitles.com/api-docs)
   For Remote, connect through an SSH tunnel or an HTTPS proxy that forwards to the engine over loopback. Use the headless setup for a direct HTTP connection.
-- Headless Remote setup. In the server’s private JSON configuration, set `tmdbTokenFile` and optionally `openSubtitlesKeyFile` to absolute paths to regular files owned by the service user with owner-only permissions. Put one credential in each file. Restart the existing service and check readiness in **Settings → Downloads**. Credentials saved from the app take precedence over these files. An unsupported older Remote server keeps ordinary downloads and needs an update for media cleanup.
+- Headless Remote setup. In the server’s private JSON configuration, set `tmdbTokenFile` and optionally `openSubtitlesKeyFile` to absolute paths to regular files owned by the service user with owner-only permissions. Put one credential in each file. Restart the existing service and check readiness in **Settings → Connections**. Credentials saved from the app take precedence over these files. An unsupported older Remote server keeps ordinary downloads and needs an update for media cleanup.
 
 Test a small authorized title with source deletion disabled before enabling cleanup on a library rule. Scan it in Jellyfin and select the downloaded tracks in playback. If identification or a subtitle lookup fails, use the separate media status and retry from Downloads.
 
@@ -496,14 +502,14 @@ The Movie Database logo by Travis Bell is used unchanged under [CC BY-SA 4.0](ht
 
 ### Desktop update
 
-Use **Settings → Updates** on an updating desktop edition. This page works even when the Remote server is offline. It shows the installed desktop version, the available version, the operation's progress and the next action.
+Use **Settings → About** on an updating desktop edition. This page works even when the Remote server is offline. It shows the installed desktop version, the available version, the operation's progress and the next action.
 
-1. Open **Settings → Updates** and select **Check for updates**.
+1. Open **Settings → About** and select **Check for updates**.
 2. Read the available version and status. The app checks the fixed `garbledhamster/putio-manager` GitHub repository for a newer stable release. It ignores drafts, prereleases and older versions. It accepts versioned release files only after it verifies the update metadata and required download checks.
 3. Save changes in other apps. If you want downloads to remain paused after the restart, pause the selected engine before continuing. Select **Update and restart** when you are ready for this desktop app to close and reopen.
 4. Wait for download and verification. Use **Cancel download** if you change your mind. Cancellation is available before the app starts saving its work for installation. During preparation and installation, wait for the result instead of closing the app or starting another installer.
 5. The app closes its Local engine through its normal save and recovery checks before it installs. If it cannot close safely, it stops the update and shows the next action. In Remote mode it disconnects this client; the server keeps its own lifecycle.
-6. After the app restarts, open **Settings → Updates**. Confirm **Installed version** matches the version you chose. Check the selected engine, saved account connection, destinations, rules, history and any recovery warnings. Resume work only when intended. A downloaded file or a full progress bar does not prove installation.
+6. After the app restarts, open **Settings → About**. Confirm **Installed version** matches the version you chose. Check the selected engine, saved account connection, destinations, rules, history and any recovery warnings. Resume work only when intended. A downloaded file or a full progress bar does not prove installation.
 
 The updater preserves the existing app profile and downloaded files. It does not change your selected engine or turn a Remote connection failure into a Local engine. It does not update or restart a Remote server. Keep the server on a compatible protocol version through the separate [Linux server upgrade](#linux-server-backup-and-upgrade) procedure.
 
@@ -714,6 +720,6 @@ Give each release a new stable three-part version in `package.json` and `package
 
 A push to `main` starts the six native builds. After all build, installation, update and payload checks pass, the publication workflow validates that exact build, signs its update metadata and Mac archives with the repository's `PUTIO_UPDATE_SIGNING_KEY` secret, verifies the uploaded files, and publishes the GitHub release. An existing version or tag is kept; publish a newer version for later changes. Do not replace files in a published release.
 
-Desktop clients find that newer stable release through **Settings → Updates** or the update CLI. Headless Linux servers have a separate [backup and upgrade procedure](#linux-server-backup-and-upgrade).
+Desktop clients find that newer stable release through **Settings → About** or the update CLI. Headless Linux servers have a separate [backup and upgrade procedure](#linux-server-backup-and-upgrade).
 
 

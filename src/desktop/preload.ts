@@ -4,6 +4,12 @@ const invoke = (channel: string, ...args: unknown[]) =>
   ipcRenderer.invoke(channel, ...args);
 const bridge: PutioBridge = {
   getState: () => invoke("getState"),
+  getBuildIdentity: () => invoke("getBuildIdentity"),
+  listExistingMedia: input => invoke("listExistingMedia", input),
+  previewExistingMedia: input => invoke("previewExistingMedia", input),
+  applyExistingMedia: input => invoke("applyExistingMedia", input),
+  getExistingMediaOperation: input => invoke("getExistingMediaOperation", input),
+  verifyMediaProvider: input => invoke("verifyMediaProvider", input),
   getDesktopUpdateStatus: () => invoke("getDesktopUpdateStatus"),
   checkDesktopUpdate: () => invoke("checkDesktopUpdate"),
   installDesktopUpdate: () => invoke("installDesktopUpdate"),

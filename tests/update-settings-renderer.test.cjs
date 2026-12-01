@@ -14,9 +14,9 @@ function fixture(api = {}) {
   const renderer = fs.readFileSync('dist/ui/renderer.js', 'utf8');
   const start = renderer.indexOf('function safeDesktopUpdateStatus('), end = renderer.indexOf('async function saveSettings()', start);
   assert.ok(start >= 0 && end > start);
-  const context = { desktopUpdate: undefined, desktopUpdatePending: false, current: 'settings', settingsTab: 'updates', search: undefined,
+  const context = { desktopUpdate: undefined, desktopUpdatePending: false, current: 'settings', settingsTab: 'about', search: undefined,
     state: { settings: { downloadDirectory: '/generated/only' }, rules: [{ id: 'generated-rule' }], target: { mode: 'remote', status: 'error' } },
-    node: element, title() {}, view: element('main'), api, desktopIntegration: undefined, render() { context.renders++; }, renders: 0,
+    node: element, title() {}, view: element('main'), api, desktopIntegration: undefined, buildIdentity: undefined, render() { context.renders++; }, renders: 0,
     button(label, id, click, className = 'secondary') { const result = element('button', label); Object.assign(result, { id, click, className }); return result; } };
   vm.runInNewContext(renderer.slice(start, end) + '\nglobalThis.testUI = {safeDesktopUpdateStatus,receiveDesktopUpdate,requestDesktopUpdate,renderDesktopUpdates,renderSettings};', context);
   return { context, ...context.testUI, draw(status = context.desktopUpdate) { context.desktopUpdate = status; const content = element('div'); context.testUI.renderDesktopUpdates(content); return content; } };
@@ -38,7 +38,7 @@ test('Updates remains usable while Remote is offline without settings saves or p
   const ui = fixture(); ui.context.desktopUpdate = ui.safeDesktopUpdateStatus(generatedStatus());
   const before = JSON.stringify(ui.context.state); ui.renderSettings();
   const panel = ui.context.view;
-  assert.ok(find(panel, 'settings-tab-updates')); assert.ok(find(panel, 'updates-check')); assert.ok(find(panel, 'updates-install'));
+  assert.ok(find(panel, 'settings-tab-about')); assert.ok(find(panel, 'updates-check')); assert.ok(find(panel, 'updates-install'));
   assert.equal(find(panel, 'settings-save'), undefined);
   assert.match(find(panel, 'updates-installed').textContent, /2.2.0/);
   assert.match(find(panel, 'updates-available').textContent, /2.2.1/);
@@ -81,7 +81,7 @@ test('update events preserve unrelated form state, and IPC failures stay control
   const before = JSON.stringify(ui.context.state); ui.receiveDesktopUpdate(generatedStatus()); assert.equal(ui.context.renders, 0); assert.equal(JSON.stringify(ui.context.state), before);
   await ui.requestDesktopUpdate('check');
   assert.equal(ui.context.desktopUpdate.phase, 'failed'); assert.ok(!/PRIVATE_|token=|private\/path/.test(JSON.stringify(ui.context.desktopUpdate)));
-  ui.context.settingsTab = 'updates'; const panel = ui.draw(); assert.match(find(panel, 'updates-next-action').textContent, /Check for updates again/);
+  ui.context.settingsTab = 'about'; const panel = ui.draw(); assert.match(find(panel, 'updates-next-action').textContent, /Check for updates again/);
 });
 
 test('preload exposes only parameterless updater methods and an unsubscribeable status event', () => {

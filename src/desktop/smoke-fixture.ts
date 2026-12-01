@@ -11,10 +11,28 @@ const libraryFixtureFile = {
 export const mediaFixtureTransport: typeof fetch = async (input, init) => {
   const address = new URL(input instanceof Request ? input.url : String(input));
   if (address.hostname === "api.themoviedb.org") {
+    if (address.pathname === "/3/authentication") return Response.json({ success: !!new Headers(init?.headers).get("Authorization") });
     if (address.pathname === "/3/search/movie" && address.searchParams.get("query")?.toLowerCase() === "harbor signal")
       return Response.json({ results: [{ id: 833900, title: "Harbor Signal", release_date: "2024-08-01" }] });
+    if (address.pathname === "/3/search/tv" && address.searchParams.get("query")?.toLowerCase() === "signal station")
+      return Response.json({ results: [{ id: 833901, name: "Signal Station", first_air_date: "2023-01-01" }] });
+    if (address.pathname === "/3/tv/833901/season/1/episode/2")
+      return Response.json({ id: 833902, name: "The Arrival", season_number: 1, episode_number: 2 });
     return Response.json({ results: [] });
   }
+  if (address.hostname === "api.opensubtitles.com" && address.pathname === "/api/v1/subtitles" && address.searchParams.get("tmdb_id") === "11") {
+    return new Headers(init?.headers).get("Api-Key") ? Response.json({ data: [], total_count: 0 }) : new Response(null, { status: 401 });
+  }
+  if (address.hostname === "api.opensubtitles.com") {
+    if (address.pathname.endsWith("/subtitles")) {
+      const language = address.searchParams.get("languages");
+      if (language !== "en") return Response.json({ data: [] });
+      const tv = address.searchParams.has("parent_tmdb_id");
+      return Response.json({ data: [{ attributes: { language, foreign_parts_only: false, moviehash_match: true, feature_details: tv ? { parent_tmdb_id: 833901, tmdb_id: 833902, season_number: 1, episode_number: 2 } : { tmdb_id: 833900, year: 2024 }, files: [{ file_id: 411, file_name: "fixture.srt" }] } }] });
+    }
+    if (address.pathname.endsWith("/download")) return Response.json({ link: "https://dl.opensubtitles.com/generated.srt" });
+  }
+  if (address.hostname === "dl.opensubtitles.com") return new Response("1\n00:00:01,000 --> 00:00:02,000\nGenerated subtitle\n");
   if (address.protocol !== "http:" || address.hostname !== "127.0.0.1") throw new Error("Unexpected generated media fixture address.");
   return fetch(input, init);
 };

@@ -6,8 +6,9 @@ import { canCheckRules, requestRuleCheck } from "./rule-check.js";
 import { presentUserError } from "./user-messages.js";
 import type { MediaEdit, MediaProviderName } from "../media";
 import type { DesktopUpdateStatus, DesktopUpdateError } from "../desktop/update-types";
+import { ExistingMediaView } from "./existing-media.js";
 
-type View = "files" | "downloads" | "transfers" | "rules" | "settings";
+type View = "files" | "downloads" | "transfers" | "rules" | "media-manager" | "settings";
 type Field = {
   name: string;
   label: string;
@@ -23,6 +24,7 @@ type Field = {
   describeValue?: (value: string) => string;
 };
 const api = window.putio;
+const existingMedia = new ExistingMediaView(api);
 const $ = <T extends HTMLElement>(id: string): T =>
   document.getElementById(id) as T;
 const node = <K extends keyof HTMLElementTagNameMap>(
@@ -38,7 +40,7 @@ const view = $("view"),
   navigation = $("navigation"),
   notice = $("notice");
 let current: View = "files",
-  settingsTab = "general",
+  settingsTab = "connections",
   state: Snapshot | undefined;
 let selectedFile: RemoteFile | undefined,
   selectedJob: string | undefined,
@@ -59,6 +61,9 @@ let search: {
   pending: boolean;
   errors: string[];
 } | undefined;
+let buildIdentity: {product: string; version: string; edition: string; build: string} | undefined;
+let providerChecks: Partial<Record<"putio" | "tmdb" | "openSubtitles", "checking" | "verified" | "failed">> = {};
+let providerCheckRevision = 0;
 let desktopUpdate: DesktopUpdateStatus | undefined;
 let desktopUpdatePending = false;
 let desktopIntegration: Awaited<ReturnType<typeof api.getDesktopIntegration>> | undefined;
@@ -109,7 +114,7 @@ function tool(
     "transfers-refresh": "Refresh", "transfers-add": "Add transfer", "transfers-cancel": "Cancel", "transfers-clear": "Clear transfers", "downloads-clear": "Clear downloads", "rules-add": "Add rule", "files-rule": "Auto download", "rules-edit": "Edit", "rules-remove": "Remove", "rules-check": "Check now",
   };
   b.append(icon(image), node("span", shortLabels[id] ?? label));
-  if (id.startsWith("nav-")) {
+  if (id.startsWith("nav-") || id.startsWith("primary-")) {
     if (active) b.setAttribute("aria-current", "page");
   } else if (/delete|cancel-all|rules-remove|transfers-cancel/.test(id)) b.classList.add("destructive");
   b.addEventListener("click", handler);
@@ -186,16 +191,23 @@ function renderLibraryCheck() {
 function renderToolbar() {
   navigation.replaceChildren();
   actions.replaceChildren();
+  const primary: [View, string, string][] = [
+    ["files", "Downloader", "downloads"],
+    ["media-manager", "Media Manager", "files"],
+    ["settings", "Settings", "settings"],
+  ];
+  const downloader = ["files", "downloads", "transfers", "rules"].includes(current);
+  for (const [id, label, img] of primary) navigation.append(tool(id === "files" ? "primary-files" : `nav-${id}`, label, img, () => {
+    current = id; clearSearch(); render();
+  }, false, id === "files" ? downloader : current === id));
   const nav: [View, string, string][] = [
     ["files", "Files", "files"],
     ["downloads", "Downloads", "downloads"],
     ["transfers", "Transfers", "transfers"],
     ["rules", "Auto Downloads", "rules"],
-    ["settings", "Settings", "settings"],
   ];
-  for (const [id, label, img] of nav)
-    navigation.append(
-      tool(
+  for (const [id, label, img] of nav) {
+    const tab = tool(
         `nav-${id}`,
         label,
         img,
@@ -207,8 +219,10 @@ function renderToolbar() {
         },
         false,
         current === id,
-      ),
-    );
+      );
+    tab.hidden = !downloader;
+    actions.append(tab);
+  }
   const has = !!state?.hasToken,
     file = selectedFile && selectedFile.id !== "0",
     folder = selectedFile?.isFolder;
@@ -371,12 +385,14 @@ function render() {
   renderToolbar();
   if (search) actions.replaceChildren();
   view.replaceChildren();
+  if (current !== "media-manager" || search) existingMedia.deactivate();
   if (search) renderSearch();
   else if (!state) view.append(node("p", "Loading settings…"));
   else if (current === "files") renderFiles();
   else if (current === "downloads") renderDownloads();
   else if (current === "transfers") renderTransfers();
   else if (current === "rules") renderRules();
+  else if (current === "media-manager") existingMedia.render(view, state, () => { current = "settings"; settingsTab = state?.target?.mode === "remote" ? "remote" : "local"; render(); });
   else renderSettings();
   const table = view.querySelector<HTMLTableElement>("table");
   if (table) {
@@ -1366,6 +1382,7 @@ function isEditedSetting(input: HTMLInputElement | null): boolean {
 }
 function refreshSettings() {
   const editedInputs = [...view.querySelectorAll<HTMLInputElement>("#settings-content input")].filter(isEditedSetting);
+  const focusedId = (document.activeElement as HTMLElement | null)?.id;
   render();
   for (const edit of editedInputs) {
     const input = $<HTMLInputElement>(edit.id);
@@ -1373,6 +1390,7 @@ function refreshSettings() {
     if (input.type === "checkbox" || input.type === "radio") input.checked = edit.checked;
     else input.value = edit.value;
   }
+  if (focusedId) document.getElementById(focusedId)?.focus();
 }
 function button(label: string, id: string, fn: () => void, cls = "secondary") {
   const b = node("button", label);
@@ -1439,12 +1457,12 @@ function receiveDesktopUpdate(value: unknown) {
   if (!next) return;
   desktopUpdate = next;
   // Status events cannot refresh another settings form or change engine/profile state.
-  if (state && current === "settings" && settingsTab === "updates" && !search) render();
+  if (state && current === "settings" && settingsTab === "about" && !search) render();
 }
 async function requestDesktopUpdate(action: "check" | "install" | "cancel" | "status") {
   if (desktopUpdatePending && action !== "cancel") return;
   desktopUpdatePending = true;
-  if (state && current === "settings" && settingsTab === "updates" && !search) render();
+  if (state && current === "settings" && settingsTab === "about" && !search) render();
   try {
     const status = await (action === "check" ? api.checkDesktopUpdate() : action === "install" ? api.installDesktopUpdate() : action === "cancel" ? api.cancelDesktopUpdate() : api.getDesktopUpdateStatus());
     if (!safeDesktopUpdateStatus(status)) throw new Error("Invalid update status");
@@ -1454,7 +1472,7 @@ async function requestDesktopUpdate(action: "check" | "install" | "cancel" | "st
     desktopUpdate = safeDesktopUpdateStatus({schema: 1, source: "github", platform: desktopUpdate?.platform ?? "unsupported", currentVersion: desktopUpdate?.currentVersion ?? "0.0.0", capability: desktopUpdate?.capability ?? "unavailable", phase: "failed", errorCode: "update-failed"});
   } finally {
     desktopUpdatePending = false;
-    if (state && current === "settings" && settingsTab === "updates" && !search) render();
+    if (state && current === "settings" && settingsTab === "about" && !search) render();
   }
 }
 function renderDesktopUpdates(content: HTMLElement) {
@@ -1485,18 +1503,22 @@ function renderDesktopUpdates(content: HTMLElement) {
   content.append(controls);
 }
 function renderMediaSettings(parent: HTMLElement) {
-  const details = node("details"); details.className = "disclosure";
+  const details = node("section");
   details.id = "media-provider-settings";
-  details.append(node("summary", "Media cleanup providers"));
+  details.append(node("h2", "Media providers"));
   const getKey = (provider: MediaProviderName, label: string) => button(label, `media-get-key-${provider}`, () => void run(() => api.openMediaProviderPage(provider)));
+  if (state?.target?.status !== "connected") {
+    details.append(node("p", "This engine is offline. Reconnect it to manage its provider credentials."), getKey("tmdb", "Get TMDB token"), getKey("openSubtitles", "Get OpenSubtitles key"));
+    parent.append(details); return;
+  }
   if (!state?.mediaSupported) {
     details.append(node("p", "Update the Remote server to use media cleanup."), getKey("tmdb", "Get TMDB token"), getKey("openSubtitles", "Get OpenSubtitles key"));
     parent.append(details);
     return;
   }
   const readiness = state.mediaProviders;
-  details.append(node("p", `TMDB metadata · ${readiness?.metadata ? "Credential saved" : "Setup needed"}`));
-  details.append(node("p", `OpenSubtitles · ${readiness?.subtitles ? "Credential saved" : "Setup needed"}`));
+  details.append(providerStatus("tmdb", "TMDB metadata", !!readiness?.metadata));
+  details.append(providerStatus("openSubtitles", "OpenSubtitles", !!readiness?.subtitles));
   if (!state.mediaCredentialsEditable) {
     const message = state.target?.mode === "remote"
       ? "Use an SSH tunnel to save keys here, or configure credential files on the Remote server."
@@ -1507,9 +1529,9 @@ function renderMediaSettings(parent: HTMLElement) {
     const metadata = node("div"), subtitles = node("div");
     metadata.className = subtitles.className = "provider-field";
     inputField(metadata, "TMDB API Read Access Token", "media-tmdb-token", "password", "");
-    metadata.append(getKey("tmdb", "Get TMDB token"));
+    metadata.append(getKey("tmdb", "Get TMDB token"), clearProviderButton("tmdb"));
     inputField(subtitles, "OpenSubtitles API key", "media-open-subtitles-key", "password", "");
-    subtitles.append(getKey("openSubtitles", "Get OpenSubtitles key"));
+    subtitles.append(getKey("openSubtitles", "Get OpenSubtitles key"), clearProviderButton("openSubtitles"));
     fields.append(metadata, subtitles);
     details.append(fields);
     const submit = button("Save provider credentials", "media-save-providers", () => {
@@ -1524,9 +1546,7 @@ function renderMediaSettings(parent: HTMLElement) {
         const next = await api.saveMediaProviders({ ...(tmdbToken ? { tmdbToken } : {}), ...(openSubtitlesKey ? { openSubtitlesKey } : {}) });
         if (generation !== engineGeneration) return;
         tmdb.value = ""; subtitle.value = "";
-        state = next; render();
-        const providerSettings = document.querySelector<HTMLDetailsElement>("#media-provider-settings");
-        if (providerSettings) providerSettings.open = true;
+        state = next; providerChecks = {}; providerCheckRevision++; render();
       }, "Media credentials saved.").finally(() => { submit.disabled = false; });
     });
     details.append(node("p", "Leave a field blank to keep its saved credential."), submit);
@@ -1538,6 +1558,51 @@ function renderMediaSettings(parent: HTMLElement) {
   parent.append(details);
 }
 
+function clearProviderButton(provider: "tmdb" | "openSubtitles"): HTMLButtonElement {
+  const b = button("Clear saved credential", `provider-clear-${provider}`, () => {
+    const generation = engineGeneration;
+    b.disabled = true;
+    void run(async () => {
+      const next = await api.saveMediaProviders(provider === "tmdb" ? {tmdbToken: ""} : {openSubtitlesKey: ""});
+      if (generation !== engineGeneration) return;
+      state = next; providerCheckRevision++; delete providerChecks[provider]; refreshSettings();
+      const stillActive = provider === "tmdb" ? next.mediaProviders?.metadata : next.mediaProviders?.subtitles;
+      showNotice(stillActive ? "Saved credential cleared. An engine-configured credential is still active." : "Saved credential cleared.");
+    }).finally(() => { b.disabled = false; });
+  });
+  return b;
+}
+function providerStatus(provider: "putio" | "tmdb" | "openSubtitles", label: string, saved: boolean): HTMLElement {
+  const row = node("div"); row.className = "provider-status";
+  const status = providerChecks[provider];
+  const text = status === "checking" ? "Checking…" : status === "verified" ? "Live verified" : status === "failed" ? "Check failed" : saved ? "Saved" : "Setup needed";
+  const message = node("p", `${label} · ${text}`); message.setAttribute("role", "status"); row.append(message);
+  const check = button(status === "failed" ? "Retry check" : "Check connection", `provider-check-${provider}`, () => {
+    const generation = engineGeneration, revision = providerCheckRevision;
+    providerChecks[provider] = "checking"; refreshSettings();
+    void api.verifyMediaProvider(provider).then(result => {
+      if (generation !== engineGeneration || revision !== providerCheckRevision) return;
+      providerChecks[provider] = result.verified ? "verified" : "failed";
+      if (current === "settings" && settingsTab === "connections") refreshSettings();
+    }).catch(() => {
+      if (generation !== engineGeneration || revision !== providerCheckRevision) return;
+      providerChecks[provider] = "failed";
+      if (current === "settings" && settingsTab === "connections") refreshSettings();
+    });
+  });
+  check.disabled = !saved || status === "checking" || state?.target?.status !== "connected" || !state?.providerVerificationSupported;
+  if (!state?.providerVerificationSupported) check.title = "Update the engine to check connections.";
+  row.append(check); return row;
+}
+async function selectSettingsEngine(mode: "local" | "remote") {
+  await run(async () => {
+    const generation = ++engineGeneration;
+    providerChecks = {}; children.clear(); expanded.clear(); selectedFile = root; selectedJob = undefined; selectedRule = undefined; selectedTransfer = undefined; transfers = []; loading = false;
+    const next = await api.selectEngine(mode);
+    if (generation !== engineGeneration) return;
+    state = next; render();
+  });
+}
 function renderSettings() {
   title("Settings");
   const layout = node("div");
@@ -1545,15 +1610,15 @@ function renderSettings() {
   const nav = node("div");
   nav.className = "subnav";
   for (const [id, label] of [
-    ["setup", "Setup"],
-    ["general", "General"],
-    ["downloads", "Downloads"],
-    ["interface", "Interface"],
-    ["updates", "Updates"],
+    ["connections", "Connections"], ["local", "Local Engine"], ["remote", "Remote Engine"],
+    ["desktop", "Desktop"], ["about", "About"],
   ]) {
     const b = button(label, `settings-tab-${id}`, () => {
       settingsTab = id;
-      render();
+      if ((id === "local" || id === "remote") && state?.target?.mode !== id) {
+        render();
+        void selectSettingsEngine(id as "local" | "remote");
+      } else render();
     });
     if (settingsTab === id) { b.className = "active"; b.setAttribute("aria-current", "page"); }
     nav.append(b);
@@ -1562,30 +1627,17 @@ function renderSettings() {
   content.className = "settings-content";
   content.id = "settings-content";
   const s = state!.settings;
-  if ((settingsTab === "downloads" || settingsTab === "interface") && state!.target?.status !== "connected") {
-    content.append(node("p", "Settings will load when the selected engine is online."));
-    layout.append(nav, content);
-    view.append(layout);
-    return;
-  }
-  if (settingsTab === "setup") {
-    content.append(node("p", `Setup uses the selected ${state!.target?.mode === "remote" ? "Remote server" : "Local computer"} engine. Downloads are saved on that host.`));
-    content.append(node("p", "1. Select an engine and connect your put.io account in General."));
-    content.append(button("Open General", "setup-general", () => { settingsTab = "general"; render(); }));
-    content.append(node("p", "2. Choose a download destination in Downloads, then select a folder in Files to create an automatic rule."));
-    content.append(button("Open Downloads settings", "setup-downloads", () => { settingsTab = "downloads"; render(); }));
-  }
-  if (settingsTab === "general") {
+  if (settingsTab === "connections") {
     const targetLabel = node("label");
     targetLabel.className = "field engine-field";
     targetLabel.append(node("span", "Engine"));
     const engineSelect = node("select"); engineSelect.id = "settings-engine";
-    for (const [value, label] of [["local", "Local"], ["remote", "Remote"]]) {
+    for (const [value, label] of [["local", "Local Engine"], ["remote", "Remote Engine"]]) {
       const option = node("option", label); option.value = value; option.selected = state!.target?.mode === value; engineSelect.append(option);
     }
     engineSelect.addEventListener("change", () => void run(async () => {
       const generation = ++engineGeneration;
-      children.clear(); expanded.clear(); selectedFile = root; selectedJob = undefined; selectedRule = undefined; selectedTransfer = undefined; transfers = []; loading = false;
+      providerChecks = {}; children.clear(); expanded.clear(); selectedFile = root; selectedJob = undefined; selectedRule = undefined; selectedTransfer = undefined; transfers = []; loading = false;
       const next = await api.selectEngine(engineSelect.value as "local" | "remote");
       if (generation !== engineGeneration) return;
       state = next; render();
@@ -1596,26 +1648,7 @@ function renderSettings() {
     status.className = "connection-status";
     status.dataset.state = state!.account?.status ?? "disconnected";
     status.textContent = `${accountText(state)}${state!.account?.message ? ` · ${presentUserError(state!.account.message, { host: state?.target?.mode }).message}` : ""}${state!.hasToken && state!.account?.status !== "connected" ? " · Connection saved" : ""}`;
-    content.append(status);
-    const remoteFields = node("details");
-    remoteFields.id = "remote-details";
-    remoteFields.className = "disclosure";
-    remoteFields.append(node("summary", "Remote connection details"));
-    const remoteHint = node("p", "Use a VPN, TLS, or SSH tunnel for the server connection.");
-    remoteHint.className = "hint";
-    remoteFields.append(remoteHint);
-    inputField(remoteFields, "Server address", "remote-url", "url", remoteConfig.url);
-    inputField(remoteFields, "Connection name (optional)", "remote-label", "text", remoteConfig.label);
-    inputField(remoteFields, remoteConfig.hasCredential ? "Client credential (leave blank to keep saved credential)" : "Client credential", "remote-token", "password", "");
-    remoteFields.append(button("Save remote connection", "remote-save", () => void run(async () => {
-      const generation = ++engineGeneration; children.clear(); expanded.clear(); selectedFile = root; transfers = []; loading = false;
-      const config = await api.configureRemote({ url: ($("remote-url") as HTMLInputElement).value.trim(), label: ($("remote-label") as HTMLInputElement).value.trim(), token: ($("remote-token") as HTMLInputElement).value });
-      if (generation !== engineGeneration) return;
-      const next = await api.getState();
-      if (generation !== engineGeneration) return;
-      remoteConfig = config; state = next; render();
-    }, "Remote connection saved.")));
-    content.append(remoteFields);
+    content.append(status, providerStatus("putio", "put.io", !!state!.hasToken));
     const storage = node("p", state!.secureStorageAvailable ? (state!.hasToken ? "Account connection is saved on this engine." : "Connect once to keep this engine signed in.") : (state!.hasToken ? "Account connection lasts until this engine stops." : "Connections last until this engine stops."));
     storage.className = "hint";
     content.append(storage);
@@ -1637,7 +1670,38 @@ function renderSettings() {
       content.append(advanced);
     }
   }
-  if (settingsTab === "downloads") {
+  if (settingsTab === "connections") renderMediaSettings(content);
+  if (settingsTab === "remote") {
+    content.append(node("h2", "Remote Engine connection"));
+    const remoteFields = node("details");
+    remoteFields.id = "remote-details";
+    remoteFields.className = "disclosure";
+    remoteFields.append(node("summary", "Remote connection details"));
+    const remoteHint = node("p", "Use a VPN, TLS, or SSH tunnel for the server connection.");
+    remoteHint.className = "hint";
+    remoteFields.append(remoteHint);
+    inputField(remoteFields, "Server address", "remote-url", "url", remoteConfig.url);
+    inputField(remoteFields, "Connection name (optional)", "remote-label", "text", remoteConfig.label);
+    inputField(remoteFields, remoteConfig.hasCredential ? "Client credential (leave blank to keep saved credential)" : "Client credential", "remote-token", "password", "");
+    remoteFields.append(button("Save remote connection", "remote-save", () => void run(async () => {
+      const generation = ++engineGeneration; children.clear(); expanded.clear(); selectedFile = root; transfers = []; loading = false;
+      const config = await api.configureRemote({ url: ($("remote-url") as HTMLInputElement).value.trim(), label: ($("remote-label") as HTMLInputElement).value.trim(), token: ($("remote-token") as HTMLInputElement).value });
+      if (generation !== engineGeneration) return;
+      const next = await api.getState();
+      if (generation !== engineGeneration) return;
+      remoteConfig = config; state = next; render();
+    }, "Remote connection saved.")));
+    remoteFields.open = true; content.append(remoteFields);
+  }
+  if (settingsTab === "local" || settingsTab === "remote") {
+    content.append(node("h2", settingsTab === "local" ? "Local Engine" : "Remote Engine"));
+    if (state!.target?.mode !== settingsTab || state!.target?.status !== "connected") {
+      content.append(node("p", "This engine is offline. Reconnect it to load its download settings."));
+      layout.append(nav, content); view.append(layout); return;
+    }
+    content.append(node("p", "Saving these settings changes this engine’s Downloader defaults. Individual rules can override retention, speed and destination."));
+    content.append(node("p", "Naming and subtitle languages are chosen per rule. New rules start with media cleanup and folder structure off."));
+    content.append(button("Open Auto Downloads rules", "settings-open-rules", () => { current = "rules"; render(); }));
     const row = node("div");
     row.className = "field-row";
     inputField(
@@ -1677,7 +1741,7 @@ function renderSettings() {
       content.append(stageRow);
       const stageBudget = inputField(content, "Staging budget (GiB)", "settings-staging-budget", "number", String(s.stagingMaxBytes / 1024 ** 3)); stageBudget.min = "0"; stageBudget.step = "any";
       const stageReserve = inputField(content, "Free-space reserve (GiB)", "settings-staging-reserve", "number", String(s.stagingMinimumFreeBytes / 1024 ** 3)); stageReserve.min = "0"; stageReserve.step = "any";
-      const help = node("p", state?.target?.mode === "remote" ? "Downloads and temporary storage use the download server. This computer only controls the server. Applies to new downloads." : "Downloads and temporary storage use this computer. Select Remote in General to use a download server."); help.className = "hint"; content.append(help);
+      const help = node("p", state?.target?.mode === "remote" ? "Downloads and temporary storage use the download server. This computer only controls the server. Applies to new downloads." : "Downloads and temporary storage use this computer. Open Remote Engine to use a download server."); help.className = "hint"; content.append(help);
       if (state!.stagingNotice) { const notice = node("p", presentUserError(state!.stagingNotice, { host: state?.target?.mode }).message); notice.className = "hint"; content.append(notice); }
     }
     const parallel = inputField(
@@ -1707,12 +1771,11 @@ function renderSettings() {
     content.append(deletion);
     inputField(content, "Delete source folders when only excluded files remain", "settings-delete-folders", "checkbox", s.deleteSourceFolders);
     const folderHelp = node("p", "Requires successful source-file deletion. Also deletes excluded files inside those folders. Watched folders are kept. For manual downloads, the source parent and its remaining files may be deleted."); folderHelp.className = "hint"; content.append(folderHelp);
-    renderMediaSettings(content);
     const speed = inputField(content, "Engine-wide download speed limit (KB/s; 0 = unlimited)", "settings-speed", "number", String((s.speedLimitBytesPerSecond ?? 0) / 1024)); speed.min = "0"; speed.step = "any";
     content.append(node("p", "Deletion defaults and inherited job limits are saved for new jobs. The current engine-wide speed limit also applies across concurrent downloads."));
 
   }
-  if (settingsTab === "interface") {
+  if (settingsTab === "desktop") {
     inputField(
       content,
       "Show tooltips",
@@ -1736,8 +1799,13 @@ function renderSettings() {
       }, "Magnet registration updated.")));
     }
   }
-  if (settingsTab === "updates") renderDesktopUpdates(content);
-  if (settingsTab === "downloads" || settingsTab === "interface") content.append(
+  if (settingsTab === "about") {
+    content.append(node("h2", "About"));
+    const identity = node("p", buildIdentity ? `${buildIdentity.product} · ${buildIdentity.version} · ${buildIdentity.edition} · ${buildIdentity.build}` : "Loading build identity…");
+    identity.id = "build-identity"; content.append(identity);
+    renderDesktopUpdates(content);
+  }
+  if (settingsTab === "local" || settingsTab === "remote" || settingsTab === "desktop") content.append(
     button(
       "Save settings",
       "settings-save",
@@ -1752,10 +1820,10 @@ async function saveSettings() {
   const patch: Partial<Settings> & { token?: string } = {};
   const field = (id: string) => $<HTMLInputElement>(`settings-${id}`);
   const edited = (id: string) => isEditedSetting(field(id));
-  if (settingsTab === "general") {
+  if (settingsTab === "connections") {
     const token = field("token")?.value.trim();
     if (token) patch.token = token;
-  } else if (settingsTab === "downloads") {
+  } else if (settingsTab === "local" || settingsTab === "remote") {
     if (edited("directory")) patch.downloadDirectory = field("directory").value;
     if (edited("stage-downloads")) patch.stageDownloads = field("stage-downloads").checked;
     if (edited("staging-directory")) patch.stagingDirectory = field("staging-directory").value;
@@ -2133,6 +2201,10 @@ api.onMagnetDestination(id => {
 
 api.onDesktopUpdateStatus(receiveDesktopUpdate);
 void requestDesktopUpdate("status");
+void api.getBuildIdentity().then(identity => {
+  buildIdentity = identity;
+  if (state && current === "settings" && settingsTab === "about") render();
+}).catch(() => { /* About remains available even if identity cannot be read. */ });
 
 api.onState((next) => {
   const previous = state;
@@ -2145,7 +2217,7 @@ api.onState((next) => {
   const jobsChanged = JSON.stringify(previous?.jobs) !== JSON.stringify(next.jobs) || previous?.paused !== next.paused;
   const rulesChanged = JSON.stringify(previous?.rules) !== JSON.stringify(next.rules) || previous?.scanStatus !== next.scanStatus || previous?.paused !== next.paused;
   const settingsOpen = current === "settings" && !search && view.querySelector(".settings-layout");
-  if (settingsOpen && (settingsTab === "downloads" || settingsTab === "interface")) {
+  if (settingsOpen && (settingsTab === "local" || settingsTab === "remote" || settingsTab === "desktop" || settingsTab === "connections")) {
     const settingsChanged = JSON.stringify(previous?.settings) !== JSON.stringify(next.settings) ||
       JSON.stringify(previous?.roots) !== JSON.stringify(next.roots) || previous?.stagingNotice !== next.stagingNotice;
     if (targetChanged) { render(); return; }
@@ -2162,7 +2234,7 @@ void run(async () => {
   remoteConfig = await api.getRemoteConnection();
   desktopIntegration = await api.getDesktopIntegration();
   state = await api.getState();
-  if (!state.hasToken) { current = "settings"; settingsTab = "setup"; }
+  if (!state.hasToken) { current = "settings"; settingsTab = "connections"; }
   render();
   if (state.hasToken) await refreshFiles();
 });
