@@ -1,3 +1,4 @@
+import { presentUserError } from "./user-messages.js";
 import type { Snapshot, PutioBridge } from "../shared";
 import type { MediaIdentity } from "../media";
 import type { ExistingMediaListing, ExistingMediaPreview, ExistingMediaOperation } from "../existing-media";
@@ -5,7 +6,7 @@ import type { ExistingMediaListing, ExistingMediaPreview, ExistingMediaOperation
 type Entry = ExistingMediaListing["entries"][number];
 const el = <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string) => { const result = document.createElement(tag); if (text !== undefined) result.textContent = text; return result; };
 const languages: [string, string][] = [["en", "English"], ["es", "Spanish"], ["fr", "French"], ["de", "German"], ["it", "Italian"], ["pt", "Portuguese"], ["ja", "Japanese"]];
-const identityLabel = (id: MediaIdentity) => `${id.title}${id.year ? ` (${id.year})` : ""}${id.kind === "episode" ? ` · Season ${id.season}, episode ${id.episode}${id.episodeTitle ? ` · ${id.episodeTitle}` : ""}` : " · Movie"} · TMDB ${id.tmdbId}`;
+const identityLabel = (id: MediaIdentity) => `${id.title}${id.year ? ` (${id.year})` : ""}${id.kind === "episode" ? ` Â· Season ${id.season}, episode ${id.episode}${id.episodeTitle ? ` Â· ${id.episodeTitle}` : ""}` : " Â· Movie"} Â· TMDB ${id.tmdbId}`;
 
 /** Independent local-library editor; no cloud actions or Downloader defaults are changed. */
 export class ExistingMediaView {
@@ -67,7 +68,7 @@ export class ExistingMediaView {
   private draw() {
     const host = this.host, state = this.snapshot; if (!host || !state) return;
     host.replaceChildren(); const section = el("section"); section.className = "existing-media"; host.append(section);
-    section.append(el("h1", "Media Manager"), el("p", `Browse and edit videos on the ${state.target?.mode === "remote" ? "Remote" : "Local"} Engine.`));
+    section.append(el("h1", "Media Manager"));
     if (state.target?.status !== "connected") { section.append(el("p", "The selected engine is offline. Reconnect it in Settings before editing files."), this.button("Open Settings", () => this.openSettings?.())); return; }
     if (!state.existingMediaSupported || typeof this.api.listExistingMedia !== "function") { section.append(el("p", "This engine does not support Media Manager. Update the engine to continue.")); return; }
     if (state.target?.mode === "remote" && state.roots?.length) {
@@ -81,7 +82,7 @@ export class ExistingMediaView {
     location.append(el("strong", this.folder ? `${rootLabel} / ${this.folder}` : rootLabel));
     if (this.folder) location.append(this.button("Back", () => { this.folder = this.folder.split(/[\\/]/).slice(0, -1).join("/"); this.selected = undefined; void this.browse(); }, "existing-back"));
     location.append(this.button("Refresh", () => void this.browse(), "existing-refresh"), this.button("Destination settings", () => this.openSettings?.())); section.append(location);
-    const status = el("p", this.loading ? "Loading folder…" : this.error); status.setAttribute("role", this.error ? "alert" : "status"); section.append(status);
+    const status = el("p", this.loading ? "Loading folderâ€¦" : this.error); status.setAttribute("role", this.error ? "alert" : "status"); section.append(status);
     if (this.listing?.incomplete) section.append(el("p", "This listing is incomplete. Narrow the folder or check access before editing."));
     if (this.listing && !this.listing.entries.length && !this.loading) section.append(el("p", "No folders or videos found here."));
     const list = el("ul"); list.className = "existing-list";
@@ -93,11 +94,20 @@ export class ExistingMediaView {
     }
     section.append(list);
     if (this.operationId) {
-      const recovery = el("div"); recovery.className = "existing-recovery"; recovery.append(el("p", `Last operation: ${this.operationId}`), this.button("Check operation status", () => void this.recover(), "existing-recover"));
+      const recovery = el("div"); recovery.className = "existing-recovery";
       const missingSubtitles = Object.values(this.receipt?.subtitles ?? {}).some(outcome => outcome.status !== "complete");
+      if (this.receipt) {
+        const summary = this.receipt.status === "complete" && missingSubtitles ? "complete Â· Some subtitles need attention" : this.receipt.status;
+        const result = el("div"); result.className = "existing-result"; result.setAttribute("role", "status");
+        result.append(el("p", `${summary}${this.receipt.message ? ` Â· ${this.receipt.message}` : ""}`));
+        if (this.receipt.destinationRelativePath) result.append(el("p", `Result: ${this.receipt.destinationRelativePath}`));
+        if (this.receipt.metadataPaths?.length) result.append(el("p", `Metadata: ${this.receipt.metadataPaths.join(" Â· ")}`));
+        for (const [language, outcome] of Object.entries(this.receipt.subtitles ?? {})) result.append(el("p", `${language}: ${outcome.status}${outcome.message ? ` Â· ${outcome.message}` : ""}`));
+        recovery.append(result);
+      }
+      recovery.append(el("p", `Last operation: ${this.operationId}`), this.button("Check operation status", () => void this.recover(), "existing-recover"));
       if (!this.receipt || this.receipt.status === "needs-review" || missingSubtitles) recovery.append(this.button(missingSubtitles ? "Retry missing subtitles" : "Retry same operation", () => void this.retry(), "existing-retry"));
       if (this.receipt?.status === "complete" || this.absentAfterRestart) recovery.append(this.button(this.absentAfterRestart ? "Discard absent operation" : "Dismiss completed operation", () => this.forgetOperation(), "existing-dismiss"));
-      if (this.receipt) { recovery.append(el("p", `${this.receipt.status}: ${this.receipt.message ?? ""}`)); for (const [language, outcome] of Object.entries(this.receipt.subtitles ?? {})) recovery.append(el("p", `${language}: ${outcome.status}${outcome.message ? ` · ${outcome.message}` : ""}`)); }
       section.append(recovery);
     }
     if (this.selected) this.drawEditor(section);
@@ -105,19 +115,19 @@ export class ExistingMediaView {
   private async browse() {
     const generation = ++this.generation; this.loading = true; this.error = ""; this.listing = undefined; this.draw();
     try { const listing = await this.api.listExistingMedia({ rootId: this.root, relativePath: this.folder }); if (generation === this.generation) this.listing = listing; }
-    catch (error) { if (generation === this.generation) this.error = error instanceof Error ? error.message : String(error); }
+    catch (error) { if (generation === this.generation) this.error = presentUserError(error, { host: this.snapshot?.target?.mode }).message; }
     finally { if (generation === this.generation) { this.loading = false; this.draw(); document.getElementById("existing-back")?.focus(); } }
   }
   private async select(entry: Entry) {
     this.selected = entry; this.destination = entry.relativePath; this.identity = undefined; this.discovery = undefined; this.preview = undefined; this.metadata = false; this.query = ""; this.kind = "movie"; this.season = ""; this.episode = ""; this.selectedLanguages.clear(); this.error = ""; this.working = true; this.draw();
     const generation = this.generation;
     try { const result = await this.api.previewExistingMedia({ rootId: this.root, relativePath: entry.relativePath, writeMetadata: false, languages: [] }); if (generation === this.generation && this.selected === entry) this.discovery = result; }
-    catch (error) { if (generation === this.generation) this.error = `Match lookup failed: ${error instanceof Error ? error.message : String(error)}. You can still rename this file.`; }
+    catch (error) { if (generation === this.generation) this.error = `Match lookup failed: ${presentUserError(error, { host: this.snapshot?.target?.mode }).message}. You can still rename this file.`; }
     finally { if (generation === this.generation) { this.working = false; this.draw(); document.getElementById("existing-destination")?.focus(); } }
   }
   private drawEditor(section: HTMLElement) {
     const editor = el("section"); editor.className = "existing-editor"; editor.append(el("h2", `Edit ${this.selected!.name}`), el("p", `Current: ${this.selected!.relativePath}`));
-    if (this.working) editor.append(el("p", "Working…"));
+    if (this.working) editor.append(el("p", "Workingâ€¦"));
     if (this.discovery?.message) editor.append(el("p", this.discovery.message));
     const search = el("fieldset"); search.append(el("legend", "Find a movie or episode"));
     const queryLabel = el("label", "Title "); const query = el("input"); query.id = "existing-query"; query.value = this.query; query.addEventListener("input", () => { this.query = query.value; }); queryLabel.append(query); search.append(queryLabel);
@@ -140,9 +150,9 @@ export class ExistingMediaView {
     editor.append(group);
     const preview = this.button("Preview changes", () => void this.prepare(), "existing-preview"); preview.disabled = this.working; editor.append(preview, this.button("Cancel", () => { const path = this.selected?.relativePath; this.selected = undefined; this.preview = undefined; this.draw(); [...(this.host?.querySelectorAll<HTMLButtonElement>("[data-existing-path]") ?? [])].find(button => button.dataset.existingPath === path)?.focus(); }, "existing-cancel"));
     if (this.preview) {
-      const result = this.preview; const details = el("div"); details.className = "existing-preview"; details.append(el("h3", "Review changes"), el("p", `Current: ${result.currentPath}`), el("p", `Destination: ${result.destinationRelativePath}`));
-      for (const [title, values] of [["Metadata", result.metadataPaths], ["Companions", result.companions], ["Collisions", result.collisions]] as const) { details.append(el("h4", title)); details.append(el("p", values.length ? values.join(" · ") : "None")); }
-      details.append(el("h4", "Requested subtitles"), el("p", this.selectedLanguages.size ? `${[...this.selectedLanguages].join(", ")} · adjacent to ${result.destinationRelativePath}; provider-specific subtitle filenames will be selected after lookup.` : "None"));
+      const result = this.preview; const details = el("div"); details.className = "existing-preview"; details.append(el("h3", "Review changes"), el("p", `Current: ${result.currentRelativePath}`), el("p", `Destination: ${result.destinationRelativePath}`));
+      for (const [title, values] of [["Metadata", result.metadataPaths], ["Companions", result.companions], ["Collisions", result.collisions]] as const) { details.append(el("h4", title)); details.append(el("p", values.length ? values.join(" Â· ") : "None")); }
+      details.append(el("h4", "Requested subtitles"), el("p", this.selectedLanguages.size ? `${[...this.selectedLanguages].join(", ")} Â· adjacent to ${result.destinationRelativePath}; provider-specific subtitle filenames will be selected after lookup.` : "None"));
       if (result.message) details.append(el("p", result.message));
       const apply = this.button("Apply changes", () => void this.apply(), "existing-apply"); apply.disabled = this.working || result.collisions.length > 0 || !!this.operationId; details.append(apply); editor.append(details);
     }
@@ -154,14 +164,14 @@ export class ExistingMediaView {
     if (this.kind === "episode" && (!/^\d+$/.test(this.season) || !/^\d+$/.test(this.episode))) { this.error = "Enter a season and episode number."; this.draw(); return; }
     this.error = ""; this.working = true; this.identity = undefined; this.preview = undefined; this.draw(); const generation = this.generation;
     try { const result = await this.api.previewExistingMedia({ rootId: this.root, relativePath: this.selected.relativePath, writeMetadata: false, languages: [], query: this.query.trim(), kind: this.kind, ...(this.kind === "episode" ? { season: Number(this.season), episode: Number(this.episode) } : {}) }); if (generation === this.generation) this.discovery = result; }
-    catch (error) { if (generation === this.generation) this.error = `Lookup failed: ${error instanceof Error ? error.message : String(error)}`; }
+    catch (error) { if (generation === this.generation) this.error = `Lookup failed: ${presentUserError(error, { host: this.snapshot?.target?.mode }).message}`; }
     finally { if (generation === this.generation) { this.working = false; this.draw(); document.getElementById("existing-identity")?.focus(); } }
   }
   private async prepare() {
     if (!this.selected) return; this.error = ""; this.working = true; this.preview = undefined; this.draw(); const generation = this.generation;
     const candidate = this.discovery?.candidates.findIndex(item => item.identity === this.identity) ?? -1;
     try { const result = await this.api.previewExistingMedia({ rootId: this.root, relativePath: this.selected.relativePath, ...(candidate >= 0 && this.discovery ? { discoveryToken: this.discovery.token, candidate } : {}), destinationRelativePath: this.destination, writeMetadata: this.metadata, languages: [...this.selectedLanguages] }); if (generation === this.generation) this.preview = result; }
-    catch (error) { if (generation === this.generation) this.error = error instanceof Error ? error.message : String(error); }
+    catch (error) { if (generation === this.generation) this.error = presentUserError(error, { host: this.snapshot?.target?.mode }).message; }
     finally { if (generation === this.generation) { this.working = false; this.draw(); document.getElementById("existing-apply")?.focus(); } }
   }
   private async apply() {

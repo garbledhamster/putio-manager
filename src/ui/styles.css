@@ -19,7 +19,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 #navigation, .actions { display: flex; align-items: center; gap: 3px; overflow-x: auto; scrollbar-width: thin; }
 #navigation { padding: 0 14px; border-top: 1px solid #383b3d; }
 .actions { min-height: 42px; padding: 4px 14px; border-top: 1px solid #383b3d; background: #303235; }
-.actions:empty { min-height: 0; padding: 0; border: 0; }
+.actions:not(:has(> :not([hidden]))) { display: none; }
 .tool { display: inline-flex; flex: none; align-items: center; gap: 6px; border: 1px solid transparent; border-radius: 4px; background: transparent; color: var(--text); padding: 6px 9px; white-space: nowrap; }
 #navigation .tool { border-radius: 0; padding: 9px 10px; color: var(--muted); border-bottom: 2px solid transparent; }
 #navigation .tool.active { color: var(--accent); border-bottom-color: var(--accent); }
@@ -182,8 +182,9 @@ th[aria-sort="descending"] .column-grip::after { content: "↓"; }
   .app-header { align-items: flex-start; flex-direction: column; justify-content: center; gap: 3px; padding-block: 7px; }
   .header-status { width: 100%; flex-wrap: wrap; }
   .header-status span { white-space: normal; overflow-wrap: anywhere; }
-  #navigation { flex: 1 1 100%; flex-wrap: wrap; gap: 0; }
-  #navigation .tool { min-height: 40px; }
+  #navigation { flex: 1 1 100%; flex-wrap: nowrap; gap: 0; }
+  #navigation .tool { min-height: 40px; padding-inline: 7px; }
+  #navigation .tool .ui-icon { display: none; }
   .actions .tool { min-height: 38px; }
   .subnav { flex-wrap: wrap; min-width: 0; }
   .settings-content, #notice, #scan-status { overflow-wrap: anywhere; }
@@ -198,13 +199,13 @@ th[aria-sort="descending"] .column-grip::after { content: "↓"; }
 
 .provider-credits { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; margin-block: .75rem; }
 .provider-credits img { display: block; width: 3rem; height: auto; }
-.provider-fields { display: grid; grid-template-columns: minmax(0, 1fr) max-content; gap: 10px 8px; margin-block-end: 12px; }
+.provider-fields { display: grid; grid-template-columns: minmax(0, 1fr) max-content max-content; gap: 10px 8px; margin-block-end: 12px; }
 .provider-field { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: end; }
 .provider-field > .field { margin: 0; min-width: 0; }
 @media (max-width: 480px) {
   .provider-fields { grid-template-columns: minmax(0, 1fr); row-gap: 12px; }
   .provider-field { row-gap: 8px; }
-  .provider-field > button { justify-self: start; }
+  .provider-field > button { justify-self: stretch; width: 100%; }
 }
 
 /* Settings controls wrap without pushing the form beyond a phone viewport. */

@@ -11,7 +11,10 @@ const libraryFixtureFile = {
 export const mediaFixtureTransport: typeof fetch = async (input, init) => {
   const address = new URL(input instanceof Request ? input.url : String(input));
   if (address.hostname === "api.themoviedb.org") {
-    if (address.pathname === "/3/authentication") return Response.json({ success: !!new Headers(init?.headers).get("Authorization") });
+    if (address.pathname === "/3/authentication") {
+      const accepted = new Headers(init?.headers).get("Authorization") === "Bearer generated-metadata-key";
+      return accepted ? Response.json({ success: true }) : Response.json({ success: false }, { status: 401 });
+    }
     if (address.pathname === "/3/search/movie" && address.searchParams.get("query")?.toLowerCase() === "harbor signal")
       return Response.json({ results: [{ id: 833900, title: "Harbor Signal", release_date: "2024-08-01" }] });
     if (address.pathname === "/3/search/tv" && address.searchParams.get("query")?.toLowerCase() === "signal station")

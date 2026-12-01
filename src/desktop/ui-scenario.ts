@@ -176,6 +176,11 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
     "startup state",
   );
   if (process.argv.includes("--existing-media-only")) {
+    await click("#settings-tab-about");
+    await waitFor("window.putio.getBuildIdentity().then(i => document.querySelector('#build-identity')?.textContent.includes(i.build) && document.querySelector('#build-identity')?.textContent.includes(i.edition))", "About identifies the running build");
+    const identity = await evaluate<{product: string; version: string; edition: string; build: string}>("window.putio.getBuildIdentity()");
+    const title = window.getTitle();
+    if (![identity.product, identity.version, identity.edition, identity.build].every(part => title.includes(part))) throw new Error("The native title must identify the open desktop build.");
     const other = new RemoteEngine(remote);
     const runExisting = async (label: string) => {
       fixtureStage = `existing-media-${label}`;
@@ -183,24 +188,37 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
       const video = path.join(root, "Harbor.Signal.2024.mkv");
       const episode = path.join(root, "unusual-episode.mkv");
       const rename = path.join(root, "rename-only.mkv");
+      const combined = path.join(root, "Harbor.Signal.2024.WEB.mkv");
+      const occupied = path.join(root, "occupied.mkv");
       const neighbor = path.join(root, "neighbor.txt");
       await writeFile(video, "generated video fixture");
       await writeFile(episode, "generated episode fixture");
       await writeFile(rename, "generated rename fixture");
+      await writeFile(combined, "generated combined fixture");
+      await writeFile(occupied, "occupied target fixture");
       await writeFile(neighbor, "unchanged neighbor");
       if (await evaluate<boolean>("window.putio.getState().then(s => s.hasToken || s.jobs.length > 0)")) throw new Error("Existing-media fixture must start signed out with zero history.");
       await click("#nav-settings"); await click("#settings-tab-connections");
+      await input("#media-tmdb-token", "generated-rejected-credential");
+      await click("#media-save-providers");
+      await waitFor("window.putio.getState().then(s => s.mediaProviders?.metadata)", "saved generated credential");
+      await click("#provider-check-tmdb");
+      await waitFor("document.querySelector('#provider-check-tmdb')?.textContent.includes('Retry')", "rejected credential can be repaired");
       await input("#media-tmdb-token", "generated-metadata-key");
       await input("#media-open-subtitles-key", "generated-subtitles-key");
       await click("#media-save-providers");
       await waitFor("window.putio.getState().then(s => s.mediaProviders?.metadata && s.mediaProviders?.subtitles)", "generated provider setup");
+      for (const provider of ["tmdb", "openSubtitles"]) {
+        await click(`#provider-check-${provider}`);
+        await waitFor(`document.querySelector('#provider-check-${provider}')?.parentElement.textContent.includes('Live verified')`, "saved connection successfully checked");
+      }
+      const before = await evaluate<string>("window.putio.getState().then(s => JSON.stringify({settings:s.settings, rules:s.rules, jobs:s.jobs}))");
       await click("#nav-media-manager");
-      await new Promise<void>(resolve => setTimeout(resolve, 1500));
-      if (!await evaluate<boolean>("Boolean(document.querySelector('[data-existing-path=\"Harbor.Signal.2024.mkv\"]'))")) throw new Error(`Generated media listing unavailable: ${await evaluate<string>("document.querySelector('#view')?.textContent || ''")}`);
+      await click("#existing-refresh");
+      await waitFor("Boolean(document.querySelector('[data-existing-path=\"Harbor.Signal.2024.WEB.mkv\"]'))", "refreshed generated media listing");
       for (const width of [340, 390, 1100]) {
         await resizeContextViewport(width, 700);
         await waitFor("document.documentElement.scrollWidth <= innerWidth + 1", "media manager fits viewport");
-        await capture(`existing-${label}-${width}`);
       }
       await click('[data-existing-path="Harbor.Signal.2024.mkv"]');
       await waitFor("document.querySelector('#existing-identity option[value=\"0\"]')", "generated movie match");
@@ -208,8 +226,16 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
       await click("#existing-metadata");
       await click("#existing-preview");
       await waitFor("document.querySelector('#existing-apply') && !document.querySelector('#existing-apply').disabled", "metadata preview");
+      for (const width of [340, 390, 1100]) {
+        await resizeContextViewport(width, 700);
+        await evaluate("(() => { const main = document.querySelector('main'); const preview = document.querySelector('.existing-preview'); main.style.paddingBottom = '800px'; main.scrollTop += preview.getBoundingClientRect().top - main.getBoundingClientRect().top; })()");
+        await waitFor("document.documentElement.scrollWidth <= innerWidth + 1 && !!document.querySelector('.existing-preview #existing-apply')", "active preview fits viewport");
+        await capture(`existing-${label}-preview-${width}`);
+      }
+      await evaluate("document.querySelector('main').style.paddingBottom = ''");
       await click("#existing-apply");
       await waitFor("document.querySelector('.existing-recovery')?.textContent.includes('complete')", "metadata operation receipt");
+      if (!await evaluate<boolean>("document.querySelector('.existing-result')?.textContent.includes('Harbor.Signal.2024.mkv') && document.querySelector('.existing-result')?.textContent.includes('Harbor.Signal.2024.nfo')")) throw new Error("Result did not show the published paths.");
       const nfo = await fs.readFile(path.join(root, "Harbor.Signal.2024.nfo"), "utf8");
       if (!nfo.includes("833900") || await fs.readFile(video, "utf8") !== "generated video fixture" || await fs.readFile(neighbor, "utf8") !== "unchanged neighbor") throw new Error("Metadata publication changed unexpected fixture files or missed identity.");
       await click("#existing-recover");
@@ -226,11 +252,30 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
       if (!await evaluate<boolean>("document.querySelector('.existing-recovery')?.textContent.includes('en: partial')")) throw new Error(`Generated subtitle failed: ${await evaluate<string>("document.querySelector('.existing-recovery')?.textContent || ''")}`);
       const subtitle = await fs.readFile(path.join(root, "Harbor.Signal.2024.en.os-411.srt"), "utf8");
       if (!subtitle.includes("Generated subtitle")) throw new Error("Generated subtitle was not published.");
+      if (!await evaluate<boolean>("document.querySelector('.existing-result')?.textContent.includes('Some subtitles need attention')")) throw new Error("Partial subtitles were presented as an unqualified completion.");
       await click("#existing-retry");
       await waitFor("document.querySelector('.existing-recovery')?.textContent.includes('en: partial')", "partial subtitle retry");
       if (await fs.readFile(path.join(root, "Harbor.Signal.2024.en.os-411.srt"), "utf8") !== subtitle) throw new Error("Subtitle retry changed an existing result.");
       await click("#existing-dismiss");
       await click("#existing-cancel");
+      await click('[data-existing-path="Harbor.Signal.2024.WEB.mkv"]');
+      await waitFor("document.querySelector('#existing-identity option[value=\"0\"]')", "combined identity");
+      await evaluate("(() => { const s = document.querySelector('#existing-identity'); s.value='0'; s.dispatchEvent(new Event('change', {bubbles:true})); })()");
+      await input("#existing-destination", "Combined Signal.mkv");
+      await click("#existing-metadata"); await click("#existing-language-en"); await click("#existing-preview");
+      await waitFor("document.querySelector('#existing-apply') && !document.querySelector('#existing-apply').disabled", "combined preview");
+      await click("#existing-cancel");
+      if (!await evaluate<boolean>("document.activeElement?.dataset.existingPath === 'Harbor.Signal.2024.WEB.mkv'")) throw new Error("Cancel did not return focus to the selected video.");
+      if (await fs.readFile(combined, "utf8") !== "generated combined fixture") throw new Error("Cancel changed the selected video.");
+      try { await fs.stat(path.join(root, "Combined Signal.mkv")); throw new Error("Cancel published a destination."); } catch (error: any) { if (error.code !== "ENOENT") throw error; }
+      await click('[data-existing-path="Harbor.Signal.2024.WEB.mkv"]');
+      await waitFor("document.querySelector('#existing-identity option[value=\"0\"]')", "combined identity again");
+      await evaluate("(() => { const s = document.querySelector('#existing-identity'); s.value='0'; s.dispatchEvent(new Event('change', {bubbles:true})); })()");
+      await input("#existing-destination", "Combined Signal.mkv"); await click("#existing-metadata"); await click("#existing-language-en"); await click("#existing-preview");
+      await waitFor("document.querySelector('#existing-apply') && !document.querySelector('#existing-apply').disabled", "combined edit ready");
+      await click("#existing-apply"); await waitFor("document.querySelector('.existing-result')?.textContent.includes('en:')", "combined result");
+      if (await fs.readFile(path.join(root, "Combined Signal.mkv"), "utf8") !== "generated combined fixture" || !(await fs.readFile(path.join(root, "Combined Signal.nfo"), "utf8")).includes("833900") || !(await fs.readFile(path.join(root, "Combined Signal.en.os-411.srt"), "utf8")).includes("Generated subtitle")) throw new Error("Combined edit did not publish expected generated files.");
+      await click("#existing-dismiss"); await click("#existing-cancel");
       await click('[data-existing-path="unusual-episode.mkv"]');
       await input("#existing-query", "Signal Station");
       await evaluate("(() => { const s = document.querySelector('#existing-kind'); s.value='episode'; s.dispatchEvent(new Event('change', {bubbles:true})); })()");
@@ -246,12 +291,17 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
       await click("#existing-dismiss");
       await click("#existing-cancel");
       await click('[data-existing-path="rename-only.mkv"]');
+      await input("#existing-destination", "occupied.mkv"); await click("#existing-preview");
+      await waitFor("document.querySelector('#existing-apply')?.disabled && document.querySelector('.existing-preview')?.textContent.includes('occupied.mkv')", "conflicting target blocked");
+      if (await fs.readFile(occupied, "utf8") !== "occupied target fixture" || await fs.readFile(rename, "utf8") !== "generated rename fixture") throw new Error("Conflict changed existing files.");
       await input("#existing-destination", "renamed.mkv"); await click("#existing-preview");
       await waitFor("document.querySelector('#existing-apply') && !document.querySelector('#existing-apply').disabled", "offline rename preview");
       await click("#existing-apply"); await waitFor("document.querySelector('.existing-recovery')?.textContent.includes('complete')", "rename receipt");
       if (await fs.readFile(path.join(root, "renamed.mkv"), "utf8") !== "generated rename fixture") throw new Error("Rename changed video bytes.");
       await click("#existing-cancel");
       if (await evaluate<boolean>("window.putio.getState().then(s => s.hasToken || s.jobs.length > 0)")) throw new Error("Existing-media action changed account or download history.");
+      const after = await evaluate<string>("window.putio.getState().then(s => JSON.stringify({settings:s.settings, rules:s.rules, jobs:s.jobs}))");
+      if (before !== after) throw new Error("Existing-media actions changed Downloader settings, rules, or queue.");
     };
     try {
       await runExisting("local");
@@ -346,17 +396,22 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
       return !!field && !!action && field.width > 0 && action.width > 0 &&
         Math.abs(action.top - field.top) <= 1 && Math.abs(action.bottom - field.bottom) <= 1 && action.left >= field.right + 6;
     })()`;
-  const providerActionsAligned = `${inlineActionAligned("#media-tmdb-token", "#media-get-key-tmdb")} &&
-    ${inlineActionAligned("#media-open-subtitles-key", "#media-get-key-openSubtitles")} &&
-    Math.abs(document.querySelector('#media-tmdb-token').getBoundingClientRect().right -
-      document.querySelector('#media-open-subtitles-key').getBoundingClientRect().right) <= 1`;
+  const providerActionsAligned = `(() => {
+    const rect = id => document.querySelector(id)?.getBoundingClientRect();
+    const rows = [
+      [rect('#media-tmdb-token'), rect('#media-get-key-tmdb'), rect('#provider-clear-tmdb')],
+      [rect('#media-open-subtitles-key'), rect('#media-get-key-openSubtitles'), rect('#provider-clear-openSubtitles')],
+    ];
+    return rows.every(([f, a, c]) => f && a && c && [a, c].every(b => Math.abs(b.top-f.top)<=1 && Math.abs(b.bottom-f.bottom)<=1) && a.left>=f.right+6 && c.left>=a.right+6 && c.right<=innerWidth) &&
+      rows[0].every((r, i) => Math.abs(r.left-rows[1][i].left)<=1 && Math.abs(r.right-rows[1][i].right)<=1);
+  })()`;
   if (process.argv.includes("--media-only")) {
     fixtureStage = "media-packaged-setup";
     await click("#advanced-token summary");
     await input("#settings-token", "fixture-token");
     await click("#settings-save");
     await waitFor("document.querySelector('#connection-status')?.textContent.includes('Connected')", "generated account");
-    await click("#nav-files");
+    await click("#primary-files");
     await click("#files-refresh");
     await click('[data-file-id="1"]');
     await click("#files-rule");
@@ -394,6 +449,7 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
     await click("#media-save-providers");
     await waitFor("window.putio.getState().then(s => s.mediaProviders?.metadata && s.mediaProviders?.subtitles && !/fixture-media|fixture-local-subtitle-key/.test(JSON.stringify(s)))", "Local provider readiness without credential values");
     await waitFor("!document.querySelector('#media-tmdb-token')?.value && !document.querySelector('#media-open-subtitles-key')?.value", "Local provider fields reset after save");
+    await click("#primary-files");
     await click("#nav-downloads");
     const id = await evaluate<string>("window.putio.getState().then(s => s.jobs.find(j => j.fileId === '15').id)");
     await click(`[data-job-id="${id}"]`);
@@ -472,12 +528,14 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
       await resizeContextViewport(width, 680);
       await evaluate("document.querySelector('#media-provider-settings').scrollIntoView({block:'start'})");
       await waitFor(`(() => {
-        const pairs = [['#media-tmdb-token', '#media-get-key-tmdb'], ['#media-open-subtitles-key', '#media-get-key-openSubtitles']];
-        return pairs.every(([field, action]) => {
+        const rows = [['#media-tmdb-token', '#media-get-key-tmdb', '#provider-clear-tmdb'], ['#media-open-subtitles-key', '#media-get-key-openSubtitles', '#provider-clear-openSubtitles']];
+        const nav = [...document.querySelectorAll('#navigation > button')].map(b => b.getBoundingClientRect());
+        return rows.every(([field, action, clear]) => {
           const f = document.querySelector(field).getBoundingClientRect();
-          const b = document.querySelector(action).getBoundingClientRect();
-          return b.top >= f.bottom + 6 && Math.abs(b.left - f.left) <= 1 && b.right <= f.right;
-        });
+          const a = document.querySelector(action).getBoundingClientRect();
+          const c = document.querySelector(clear).getBoundingClientRect();
+          return a.top >= f.bottom + 6 && c.top >= a.bottom + 6 && [a, c].every(b => Math.abs(b.left - f.left) <= 1 && Math.abs(b.right - f.right) <= 1 && b.right <= innerWidth);
+        }) && nav.length === 3 && nav.every(b => b.top === nav[0].top && b.right <= innerWidth) && getComputedStyle(document.querySelector('#actions')).display === 'none';
       })()`, "provider actions stack under their own inputs at narrow width");
       await evaluate("document.querySelector('#media-get-key-openSubtitles').focus()");
       await waitFor("document.activeElement?.id === 'media-get-key-openSubtitles'", "keyboard focus on a narrow provider action");
@@ -528,7 +586,7 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
   window.webContents.send("desktop-update-status", await evaluate("window.putio.getDesktopUpdateStatus()"));
   window.webContents.send("state", originalSnapshot);
   if (window.isVisible()) throw new Error("Smoke window must remain hidden.");
-  await click("#nav-files");
+  await click("#primary-files");
   await checkLayout("default Files");
   await capture("files-default");
   await click("#nav-settings");
@@ -555,6 +613,7 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
   await new Promise(resolve => setTimeout(resolve, 250));
   await checkLayout("narrow General");
   await capture("general-narrow-not-connected");
+  await click("#primary-files");
   for (const view of ["files", "downloads", "transfers", "rules", "settings"]) {
     await click(`#nav-${view}`);
     await checkLayout(`narrow ${view}`);
@@ -678,7 +737,7 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
   await click("#settings-tooltips");
   await click("#settings-save");
   await waitFor(`window.putio.getState().then(s => s.settings.showToolTips && document.querySelector('#nav-rules').getAttribute('aria-description')?.includes('selected put.io folders') && document.querySelector('#notice .message-text')?.textContent === 'Settings saved.')`, "tooltip preference enabled and accessible explanation rendered");
-  await click("#nav-files");
+  await click("#primary-files");
   await click("#files-refresh");
   await waitFor(
     "Boolean(document.querySelector('[data-file-id=\"1\"]'))",

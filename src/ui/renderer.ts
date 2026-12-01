@@ -1380,8 +1380,8 @@ function isEditedSetting(input: HTMLInputElement | null): boolean {
     ? input.checked !== input.defaultChecked
     : input.value !== input.defaultValue;
 }
-function refreshSettings() {
-  const editedInputs = [...view.querySelectorAll<HTMLInputElement>("#settings-content input")].filter(isEditedSetting);
+function refreshSettings(preserve: (input: HTMLInputElement) => boolean = () => true) {
+  const editedInputs = [...view.querySelectorAll<HTMLInputElement>("#settings-content input")].filter(input => isEditedSetting(input) && preserve(input));
   const focusedId = (document.activeElement as HTMLElement | null)?.id;
   render();
   for (const edit of editedInputs) {
@@ -1600,7 +1600,9 @@ async function selectSettingsEngine(mode: "local" | "remote") {
     providerChecks = {}; children.clear(); expanded.clear(); selectedFile = root; selectedJob = undefined; selectedRule = undefined; selectedTransfer = undefined; transfers = []; loading = false;
     const next = await api.selectEngine(mode);
     if (generation !== engineGeneration) return;
-    state = next; render();
+    state = next;
+    if (current === "settings" && settingsTab === "remote") refreshSettings(input => input.id.startsWith("remote-"));
+    else render();
   });
 }
 function renderSettings() {
@@ -2220,7 +2222,11 @@ api.onState((next) => {
   if (settingsOpen && (settingsTab === "local" || settingsTab === "remote" || settingsTab === "desktop" || settingsTab === "connections")) {
     const settingsChanged = JSON.stringify(previous?.settings) !== JSON.stringify(next.settings) ||
       JSON.stringify(previous?.roots) !== JSON.stringify(next.roots) || previous?.stagingNotice !== next.stagingNotice;
-    if (targetChanged) { render(); return; }
+    if (targetChanged) {
+      if (settingsTab === "remote") refreshSettings(input => input.id.startsWith("remote-"));
+      else render();
+      return;
+    }
     if (settingsChanged) { refreshSettings(); return; }
   }
   if ((targetChanged || tokenChanged) && search) clearSearch();

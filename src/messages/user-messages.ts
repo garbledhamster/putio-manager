@@ -35,7 +35,7 @@ export type UserErrorCode =
   | "magnet-invalid" | "zip-required" | "folder-changed" | "startup-setting" | "folder-open"
   | "speed-value" | "minimum-size" | "schedule-time" | "rule-folder-choice" | "magnet-destination" | "move-refresh"
   | "library-review" | "library-busy" | "library-cloud-hold" | "library-update" | "library-unavailable"
-  | "temporary-folder-changed" | "media-stale" | "media-unavailable" | "media-input" | "media-update" | "media-provider" | "media-recovery" | "list-update";
+  | "temporary-folder-changed" | "media-stale" | "media-unavailable" | "media-input" | "media-update" | "media-provider" | "media-recovery" | "media-busy" | "media-receipt-limit" | "list-update";
 
 // Read only known scalar fields. Never stringify an unknown object or inspect its contents.
 function diagnostic(error: unknown): { text: string; code: string; kind: string } {
@@ -56,6 +56,14 @@ function diagnostic(error: unknown): { text: string; code: string; kind: string 
 export function classifyUserError(error: unknown, context: UserMessageContext = {}): UserErrorCode {
   const { text: t, code, kind } = diagnostic(error);
   const c = { ...context.job, ...context };
+  if (/^update the remote engine to manage existing media\.?$/.test(t)) return "media-update";
+  if (/^(?:the selected library root is unavailable|library volume changed)\.?$/.test(t)) return "library-unavailable";
+  if (/^(?:preview expired; preview again|choose a match from a current discovery preview|operation id already belongs to another preview)\.?$/.test(t)) return "media-stale";
+  if (/^(?:invalid library (?:path|root|location)|invalid media (?:preview|options|kind|operation)|invalid search title|invalid operation id|choose a (?:video file|confirmed media match|supported provider)|enter a season and episode|the video extension must remain unchanged)\.?$/.test(t)) return "media-input";
+  if (/^(?:the folder is too large to safely identify companion files|companion files are ambiguous because videos share a basename|a companion (?:changed(?: or its destination is occupied)?|is missing)|companion destination is occupied|existing metadata conflicts with the selected match|metadata destination is occupied|destination (?:is occupied|changed)|resolve the destination conflicts before applying)\.?$/.test(t)) return "media-recovery";
+  if (/^operation receipt limit reached; existing recovery records were preserved\.?$/.test(t)) return "media-receipt-limit";
+  if (/^(?:another media operation is active|wait for the overlapping download or media edit to finish|an overlapping media operation is active; try again after it finishes)\.?$/.test(t)) return "media-busy";
+  if (/^unexpected provider response\.?$/.test(t)) return "media-provider";
   if (/^update the remote engine to clear lists/.test(t)) return "list-update";
   if (/^update the remote engine to manage library versions/.test(t)) return "library-update";
   if (/^a library version check is in progress/.test(t)) return "library-busy";
@@ -153,12 +161,14 @@ export function presentUserError(error: unknown, context: UserMessageContext = {
     "list-update": ["Clearing lists needs a newer server.", "The connected server does not support clearing lists.", "Update the Remote server."],
     "library-update": ["Library version protection needs a newer server.", "The connected server does not support version protection.", "Update the Remote server."],
     "library-unavailable": ["The selected library folder is unavailable.", `The download engine on ${host} could not open the selected folder.`, "Reconnect the library storage or choose an available folder in Settings."],
-    "media-stale": ["The media preview expired.", "The selected engine or the saved file changed.", "Open Edit media again."],
+    "media-stale": ["The media preview expired.", "The selected connection or the saved file changed.", "Open Media Manager or Edit media and preview the file again."],
     "media-unavailable": ["This download cannot be edited yet.", "Edit media needs a verified file and an available engine.", "Check the download status and resume the engine if paused."],
     "media-input": ["Check the media settings.", "The selection, filename, or provider credential was rejected.", "Correct the setting and try again."],
     "media-provider": ["The media provider could not complete this request.", "Metadata and subtitle services are configured on the download engine.", "Check the provider settings or retry the lookup later."],
-    "media-recovery": ["Media cleanup needs a file check.", "The app could not confirm or finish a change to the video or a companion file.", "Inspect the saved result in Downloads before trying again."],
-    "media-update": ["Media cleanup needs a newer server.", "The connected server does not provide Edit media.", "Update the Remote server."],
+    "media-recovery": ["The media files need a check.", "The app could not confirm or finish a change to the video or a companion file.", "Inspect the files in Media Manager or Downloads before trying again."],
+    "media-busy": ["The media files are busy.", "Another action is using files needed for this change.", "Wait for the other action to finish, then try again."],
+    "media-receipt-limit": ["Media Manager cannot start another change.", "The saved operation history has reached its limit.", "Contact support to review the saved history before continuing."],
+    "media-update": ["Media editing needs a newer server.", "The connected server does not support this media action.", "Update the Remote server."],
     "unknown": ["The action stopped.", "The app cannot identify a safe automatic solution.", `Check Settings and the download folder on ${host}. Contact support if the problem continues.`],
     "storage-full": ["The disk is full.", `The app cannot write more data on ${host}.`, `Free disk space on ${host}. ${repair}`],
     "storage-limit": ["There is not enough download space.", `The download needs more space or a higher storage limit on ${host}.`, `Check free space and storage limits in Settings on ${host}. ${repair}`],
