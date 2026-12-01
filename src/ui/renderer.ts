@@ -64,6 +64,7 @@ let search: {
 let buildIdentity: {product: string; version: string; edition: string; build: string} | undefined;
 let providerChecks: Partial<Record<"putio" | "tmdb" | "openSubtitles", "checking" | "verified" | "failed">> = {};
 let providerCheckRevision = 0;
+let providerSavePending = false;
 let desktopUpdate: DesktopUpdateStatus | undefined;
 let desktopUpdatePending = false;
 let desktopIntegration: Awaited<ReturnType<typeof api.getDesktopIntegration>> | undefined;
@@ -1540,15 +1541,21 @@ function renderMediaSettings(parent: HTMLElement) {
       const tmdbToken = tmdb.value.trim();
       const openSubtitlesKey = subtitle.value.trim();
       if (!tmdbToken && !openSubtitlesKey) { showNotice("Enter a provider credential.", true); return; }
+      if (providerSavePending) return;
       const generation = engineGeneration;
-      submit.disabled = true;
+      providerSavePending = true; providerChecks = {}; providerCheckRevision++;
+      refreshSettings();
       void run(async () => {
         const next = await api.saveMediaProviders({ ...(tmdbToken ? { tmdbToken } : {}), ...(openSubtitlesKey ? { openSubtitlesKey } : {}) });
         if (generation !== engineGeneration) return;
         tmdb.value = ""; subtitle.value = "";
-        state = next; providerChecks = {}; providerCheckRevision++; render();
-      }, "Media credentials saved.").finally(() => { submit.disabled = false; });
+        state = next; render();
+      }, "Media credentials saved.").finally(() => {
+        providerSavePending = false;
+        if (current === "settings" && settingsTab === "connections") refreshSettings();
+      });
     });
+    submit.disabled = providerSavePending;
     details.append(node("p", "Leave a field blank to keep its saved credential."), submit);
   }
   const credits = node("div"); credits.className = "provider-credits"; credits.setAttribute("aria-label", "Provider credits");
@@ -1570,6 +1577,7 @@ function clearProviderButton(provider: "tmdb" | "openSubtitles"): HTMLButtonElem
       showNotice(stillActive ? "Saved credential cleared. An engine-configured credential is still active." : "Saved credential cleared.");
     }).finally(() => { b.disabled = false; });
   });
+  b.disabled = providerSavePending;
   return b;
 }
 function providerStatus(provider: "putio" | "tmdb" | "openSubtitles", label: string, saved: boolean): HTMLElement {
@@ -1590,7 +1598,7 @@ function providerStatus(provider: "putio" | "tmdb" | "openSubtitles", label: str
       if (current === "settings" && settingsTab === "connections") refreshSettings();
     });
   });
-  check.disabled = !saved || status === "checking" || state?.target?.status !== "connected" || !state?.providerVerificationSupported;
+  check.disabled = providerSavePending || !saved || status === "checking" || state?.target?.status !== "connected" || !state?.providerVerificationSupported;
   if (!state?.providerVerificationSupported) check.title = "Update the engine to check connections.";
   row.append(check); return row;
 }

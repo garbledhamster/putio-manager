@@ -200,18 +200,22 @@ export async function runUiScenario(window: BrowserWindow, remote: { url: string
       if (await evaluate<boolean>("window.putio.getState().then(s => s.hasToken || s.jobs.length > 0)")) throw new Error("Existing-media fixture must start signed out with zero history.");
       await click("#nav-settings"); await click("#settings-tab-connections");
       await input("#media-tmdb-token", "generated-rejected-credential");
+      fixtureStage = `provider-${label}-save-rejected`;
       await click("#media-save-providers");
-      await waitFor("window.putio.getState().then(s => s.mediaProviders?.metadata)", "saved generated credential");
+      await waitFor("window.putio.getState().then(s => s.mediaProviders?.metadata && !document.querySelector('#media-save-providers')?.disabled && !document.querySelector('#media-tmdb-token')?.value)", `saved rejected credential on ${label}`);
       await click("#provider-check-tmdb");
       await waitFor("document.querySelector('#provider-check-tmdb')?.textContent.includes('Retry')", "rejected credential can be repaired");
       await input("#media-tmdb-token", "generated-metadata-key");
       await input("#media-open-subtitles-key", "generated-subtitles-key");
+      fixtureStage = `provider-${label}-save-valid`;
       await click("#media-save-providers");
-      await waitFor("window.putio.getState().then(s => s.mediaProviders?.metadata && s.mediaProviders?.subtitles)", "generated provider setup");
+      await waitFor("window.putio.getState().then(s => s.mediaProviders?.metadata && s.mediaProviders?.subtitles && !document.querySelector('#media-save-providers')?.disabled && !document.querySelector('#media-tmdb-token')?.value && !document.querySelector('#media-open-subtitles-key')?.value)", `saved valid credentials on ${label}`);
       for (const provider of ["tmdb", "openSubtitles"]) {
+        fixtureStage = `provider-${label}-${provider}-check`;
         await click(`#provider-check-${provider}`);
-        await waitFor(`document.querySelector('#provider-check-${provider}')?.parentElement.textContent.includes('Live verified')`, "saved connection successfully checked");
+        await waitFor(`document.querySelector('#provider-check-${provider}')?.parentElement.textContent.includes('Live verified')`, `${provider} saved connection successfully checked on ${label}`);
       }
+      fixtureStage = `existing-media-${label}`;
       const before = await evaluate<string>("window.putio.getState().then(s => JSON.stringify({settings:s.settings, rules:s.rules, jobs:s.jobs}))");
       await click("#nav-media-manager");
       await click("#existing-refresh");

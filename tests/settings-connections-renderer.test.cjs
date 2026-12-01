@@ -11,7 +11,7 @@ function fixture(verify, save) {
   const notices = [];
   const context = {
     state: {target:{mode:'remote',status:'connected'},providerVerificationSupported:true,mediaProviders:{metadata:true,subtitles:true}},
-    engineGeneration: 1, providerCheckRevision: 0, providerChecks: {}, current:'settings', settingsTab:'connections',
+    engineGeneration: 1, providerCheckRevision: 0, providerSavePending: false, providerChecks: {}, current:'settings', settingsTab:'connections',
     api: {verifyMediaProvider:verify, saveMediaProviders:save},
     node(tag, text='') { return {tag,textContent:text,children:[],setAttribute(){},append(...items){this.children.push(...items);}}; },
     button(label,id,click) { return {label,id,click,disabled:false}; },
@@ -39,4 +39,13 @@ test('clear targets only the chosen credential and acknowledges an active engine
   ui.clearProviderButton('tmdb').click(); await settle();
   assert.equal(JSON.stringify(calls), JSON.stringify([{tmdbToken:''}]));
   assert.match(ui.notices[0],/engine-configured credential is still active/);
+});
+
+test('provider checks remain unavailable until an in-flight credential save completes', () => {
+  const ui = fixture(async () => ({verified:true}), async () => ({}));
+  ui.context.providerSavePending = true;
+  assert.equal(ui.providerStatus('tmdb','TMDB',true).children[1].disabled,true);
+  assert.equal(ui.clearProviderButton('tmdb').disabled,true);
+  ui.context.providerSavePending = false;
+  assert.equal(ui.providerStatus('tmdb','TMDB',true).children[1].disabled,false);
 });

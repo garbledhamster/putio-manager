@@ -324,7 +324,13 @@ function bindHandlers() {
     if (mode === "remote") await switchEngine("remote");
     return result;
   }));
-  bind("selectEngine", async (next: unknown) => { if (next !== "local" && next !== "remote") throw new Error("Invalid engine."); return updateTarget(() => switchEngine(next)); });
+  bind("selectEngine", async (next: unknown) => {
+    if (next !== "local" && next !== "remote") throw new Error("Invalid engine.");
+    return updateTarget(() => {
+      if (mode === next && client && latest?.target?.status === "connected") return state();
+      return switchEngine(next);
+    });
+  });
   bind("connectAccount", async () => {
     const context = captureTarget(); const engine = context.engine;
     const link = await engine.execute("beginAccountLink") as { url: string; expiresAt: string };
